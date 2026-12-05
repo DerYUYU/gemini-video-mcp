@@ -90,3 +90,14 @@ test('Moduszeile nennt die Begruendung, t= in der URL wird als Hinweis gemeldet'
   assert.match(text, /Zeitmarke t=1m30s/);
   assert.match(text, /start: "1:30"/);
 });
+
+test('Systemanweisung verlangt die Sprache der Frage und geht bei jeder Frage mit', async () => {
+  assert.match(SYSTEM_ANWEISUNG, /Antworte in der Sprache der Frage/);
+  const server = await starteTestserver({ modelle: { [M1]: [okAntwort(M1)] } });
+  try {
+    await analyseVideo({ url: URL, prompt: 'x', start: 0, end: 30 }, { client: server.client, holeTitel: async () => null });
+    assert.match(server.interaktionen()[0].body.system_instruction, /Sprache der Frage/);
+  } finally {
+    await server.schliessen();
+  }
+});
