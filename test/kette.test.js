@@ -1,7 +1,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { frageVideo, modellKette, vergissAliasse, KETTEN } from '../src/gemini.js';
+import { frageVideo, modellKette, vergissAliasse, hebeSperrenAuf, KETTEN } from '../src/gemini.js';
 import { starteTestserver, okAntwort, fehlerAntwort, kontingent429, KURZE_PAUSEN } from './hilfe/testserver.js';
 
 const [M1, M2, M3, M4] = KETTEN.schnell;
@@ -10,6 +10,7 @@ beforeEach(() => {
   delete process.env.GEMINI_MODEL;
   delete process.env.GEMINI_MODEL_FALLBACKS;
   vergissAliasse();
+  hebeSperrenAuf();
 });
 
 async function frage(server, extra = {}) {
@@ -101,6 +102,7 @@ test('400 mit Modellbezug wird uebersprungen, 400 zum Video bricht ab', async ()
       assert.equal((await frage(server)).modellAngefragt, M2);
     },
   );
+  hebeSperrenAuf();
   await mitServer({ [M1]: [fehlerAntwort(400, 'The video URI could not be fetched.')], [M2]: [okAntwort(M2)] }, async (server) => {
     await assert.rejects(frage(server), { code: 'video_nicht_abrufbar' });
     assert.deepEqual(server.gefragteModelle(), [M1]);
@@ -218,5 +220,68 @@ test('alle ueberlastet: drei Runden, dann Meldung mit allen Modellen', async () 
 test('Zeitueberschreitung wird als timeout gemeldet', async () => {
   await mitServer({ [M1]: [{ haengt: true }] }, async (server) => {
     await assert.rejects(frage(server, { timeoutMs: 200 }), { code: 'timeout' });
+  });
+});
+
+test('Abbruch durch den Client stoppt die laufende Anfrage sofort', async () => {
+  await mitServer({ [M1]: [{ haengt: true }] }, async (server) => {
+    const steuerung = new AbortController();
+    setTimeout(() => steuerung.abort(), 50);
+    const beginn = Date.now();
+    await assert.rejects(frage(server, { signal: steuerung.signal }), { code: 'abgebrochen' });
+    assert.ok(Date.now() - beginn < 2000);
+  });
+});
+
+test('nach Zeitueberschreitung einmal das schnellste Modell', async () => {
+  await mitServer({ 'gemini-3.8-flash': [{ haengt: true }], 'gemini-3.6-flash': [okAntwort('gemini-3.6-flash')] }, async (server) => {
+    const e = await frage(server, { qualitaet: 'gruendlich', timeoutMs: 200 });
+    assert.equal(e.modellAngefragt, 'gemini-3.6-flash');
+    assert.deepEqual(server.gefragteModelle(), ['gemini-3.8-flash', 'gemini-3.6-flash']);
+    assert.equal(e.uebersprungen[0].art, 'timeout');
+  });
+});
+
+test('Gesamtfrist: ohne genug Restzeit kein Versuch, klare Meldung', async () => {
+  await mitServer({ [M1]: [okAntwort(M1)] }, async (server) => {
+    await assert.rejects(frage(server, { gesamtMs: 5000 }), (f) => f.code === 'timeout' && /Gesamtfrist/.test(f.message));
+    assert.equal(server.gefragteModelle().length, 0);
+  });
+});
+
+test('hoechstens zwei Gemini-Anfragen gleichzeitig, der Rest wartet mit Meldung', async () => {
+  await mitServer({ [M1]: [{ ...okAntwort(M1), verzoegerungMs: 150 }] }, async (server) => {
+    const meldungen = [];
+    const alle = await Promise.all([1, 2, 3, 4].map(() => frage(server, { melde: (t) => meldungen.push(t) })));
+    assert.equal(alle.length, 4);
+    assert.equal(server.gleichzeitig.max, 2);
+    assert.ok(meldungen.some((m) => /freien Platz/.test(m)));
+  });
+});
+
+test('Sperrliste: ein ueberlastetes Modell wird im naechsten Aufruf uebersprungen', async () => {
+  await mitServer({ [M1]: [fehlerAntwort(503, 'overloaded'), okAntwort(M1)], [M2]: [okAntwort(M2)] }, async (server) => {
+    await frage(server);
+    const zweiter = await frage(server);
+    assert.equal(zweiter.modellAngefragt, M2);
+    assert.deepEqual(server.gefragteModelle(), [M1, M2, M2]);
+    assert.match(zweiter.uebersprungen[0].text, /gesperrt bis \d\d:\d\d Uhr/);
+  });
+});
+
+test('Sperrliste: sind alle nur ueberlastet gesperrt, wird trotzdem gefragt', async () => {
+  process.env.GEMINI_MODEL_FALLBACKS = 'none';
+  const ueberlastet = fehlerAntwort(503, 'overloaded');
+  await mitServer({ [M1]: [ueberlastet, ueberlastet, ueberlastet, okAntwort(M1)] }, async (server) => {
+    await assert.rejects(frage(server), { code: 'kette_erschoepft' });
+    assert.equal((await frage(server)).modellAngefragt, M1);
+  });
+});
+
+test('Kettenereignisse gehen an melde', async () => {
+  await mitServer({ [M1]: [fehlerAntwort(503, 'overloaded')], [M2]: [okAntwort(M2)] }, async (server) => {
+    const meldungen = [];
+    await frage(server, { melde: (t) => meldungen.push(t) });
+    assert.deepEqual(meldungen, [`Frage ${M1}.`, `${M1}: ueberlastet (HTTP 503).`, `Frage ${M2}.`]);
   });
 });

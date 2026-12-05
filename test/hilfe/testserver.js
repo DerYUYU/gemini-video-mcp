@@ -11,8 +11,15 @@ import http from 'node:http';
 import { setTimeout as warte } from 'node:timers/promises';
 import { GoogleGenAI } from '@google/genai';
 
-export async function starteTestserver({ modelle = {}, modelsList = { status: 200, body: { models: [] } } } = {}) {
+export async function starteTestserver({
+  modelle = {},
+  modelsList = { status: 200, body: { models: [] } },
+  dateien = [],
+} = {}) {
   const anfragen = [];
+  const geloescht = [];
+  const ablage = [...dateien];
+  const gleichzeitig = { jetzt: 0, max: 0 };
   const warteschlangen = new Map(Object.entries(modelle).map(([m, liste]) => [m, [...liste]]));
 
   const server = http.createServer(async (req, res) => {
@@ -36,12 +43,23 @@ export async function starteTestserver({ modelle = {}, modelsList = { status: 20
         : liste[0];
     } else if (req.method === 'GET' && req.url.startsWith('/v1beta/models')) {
       antwort = modelsList;
+    } else if (req.method === 'GET' && req.url.startsWith('/v1beta/files?')) {
+      antwort = { status: 200, body: { files: ablage } };
+    } else if (req.method === 'DELETE' && req.url.startsWith('/v1beta/files/')) {
+      const name = decodeURIComponent(req.url.slice('/v1beta/'.length).split('?')[0]);
+      const stelle = ablage.findIndex((f) => f.name === name);
+      if (stelle >= 0) ablage.splice(stelle, 1);
+      geloescht.push(name);
+      antwort = { status: 200, body: {} };
     } else {
       antwort = fehlerAntwort(404, 'unbekannter Pfad im Testserver');
     }
 
     if (antwort.haengt) return;
+    gleichzeitig.jetzt += 1;
+    gleichzeitig.max = Math.max(gleichzeitig.max, gleichzeitig.jetzt);
     if (antwort.verzoegerungMs) await warte(antwort.verzoegerungMs);
+    gleichzeitig.jetzt -= 1;
     res.writeHead(antwort.status ?? 200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(antwort.body ?? {}));
   });
@@ -53,6 +71,9 @@ export async function starteTestserver({ modelle = {}, modelsList = { status: 20
   return {
     client,
     anfragen,
+    gleichzeitig,
+    geloescht,
+    ablage,
     interaktionen: () => anfragen.filter((a) => a.pfad.startsWith('/v1beta/interactions')),
     gefragteModelle: () =>
       anfragen.filter((a) => a.pfad.startsWith('/v1beta/interactions')).map((a) => a.body?.model),

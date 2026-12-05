@@ -2,7 +2,7 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { analyseVideo, formatiere, INHALTSZEILE } from '../src/analyze.js';
-import { KETTEN, vergissAliasse } from '../src/gemini.js';
+import { KETTEN, vergissAliasse, hebeSperrenAuf } from '../src/gemini.js';
 import { SYSTEM_ANWEISUNG } from '../src/prompt.js';
 import { starteTestserver, okAntwort, fehlerAntwort, KURZE_PAUSEN } from './hilfe/testserver.js';
 
@@ -13,6 +13,7 @@ beforeEach(() => {
   delete process.env.GEMINI_MODEL;
   delete process.env.GEMINI_MODEL_FALLBACKS;
   vergissAliasse();
+  hebeSperrenAuf();
 });
 
 async function analysiere(modelle, args = {}) {
