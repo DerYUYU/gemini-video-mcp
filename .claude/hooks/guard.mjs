@@ -27,14 +27,18 @@ try {
 
 const werkzeug = ereignis.tool_name ?? '';
 const eingabe = ereignis.tool_input ?? {};
-const pfad = String(eingabe.file_path ?? '').replace(/\\/g, '/');
+// Grep liefert path und glob statt file_path.
+const pfad = String(eingabe.file_path ?? eingabe.notebook_path ?? eingabe.path ?? '').replace(/\\/g, '/');
+const muster = String(eingabe.glob ?? '');
 
 /** .env und .env.local treffen zu, .env.example ausdruecklich nicht. */
 const ZEIGT_AUF_ENV = /(^|\/)\.env(?!\.example)(\.|$)/;
 
 if (modus === 'env-guard') {
-  const ueberDatei = ZEIGT_AUF_ENV.test(pfad);
-  const ueberShell = werkzeug === 'Bash' && /\.env(?!\.example)(?![\w-])/.test(String(eingabe.command ?? ''));
+  const ueberDatei = ZEIGT_AUF_ENV.test(pfad) || ZEIGT_AUF_ENV.test(muster);
+  const ueberShell =
+    (werkzeug === 'Bash' || werkzeug === 'PowerShell') &&
+    /\.env(?!\.example)(?![\w-])/.test(String(eingabe.command ?? ''));
 
   if (ueberDatei || ueberShell) {
     console.log(
