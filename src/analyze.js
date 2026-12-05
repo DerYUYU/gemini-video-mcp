@@ -7,7 +7,7 @@
 import { erkenneQuelle, loeseInstagramShareAuf, pruefeInstagramUrl } from './quelle.js';
 import { parseZeit, alsOffset, alsZeitcode } from './time.js';
 import { DEFAULT_PROMPT, SYSTEM_ANWEISUNG, mitZeitrahmen } from './prompt.js';
-import { frageVideo, holeClient, DEFAULT_TIMEOUT_MS, DEFAULT_GESAMT_MS, QUALITAETEN, FehlerGemini } from './gemini.js';
+import { frageVideo, holeClient, videoTokens, DEFAULT_TIMEOUT_MS, DEFAULT_GESAMT_MS, QUALITAETEN, FehlerGemini } from './gemini.js';
 import { ladeInstagramVideo, entferneVerzeichnis } from './ytdlp.js';
 import { ladeHoch, loescheDatei, loescheAlteKopien, dateienMitPraefix, dauerAusMetadaten, INSTAGRAM_PRAEFIX } from './files.js';
 import { stelleBereit } from './lokal.js';
@@ -203,7 +203,7 @@ export async function analyseVideo(
           ? null
           : `${start !== null ? alsZeitcode(start) : 'Anfang'} - ${end !== null ? alsZeitcode(end) : 'Ende'}`,
       warnungen: warnungen(ergebnis, plan),
-      hinweise,
+      hinweise: [...hinweise, ...nachholHinweis(ergebnis)],
       kopie: ergebnis.bereitstellung
         ? { wiederverwendet: ergebnis.bereitstellung.wiederverwendet, ablauf: ergebnis.bereitstellung.ablauf }
         : null,
@@ -458,6 +458,16 @@ function hinweisStatus({ status, fehlerDetails }) {
   return `Die API meldet den Status "${status}" statt "completed", die Antwort kann unvollstaendig sein.${fehler}`;
 }
 
+/** Hinweis, wenn der erste Versuch das Video nicht angesehen hat und wiederholt wurde. */
+function nachholHinweis({ nachgeholt }) {
+  if (!nachgeholt) return [];
+  const zahl = (n) => Number(n ?? 0).toLocaleString('de-DE');
+  const erster = `Der erste Versuch (${nachgeholt.modell}, ${zahl(nachgeholt.ersteTokens)} Tokens) hat das Video nicht angesehen`;
+  if (!nachgeholt.versucht) return [`${erster}, fuer einen zweiten reichte die Zeit nicht.`];
+  if (nachgeholt.fehler) return [`${erster}, der zweite scheiterte: ${nachgeholt.fehler}`];
+  return [`${erster}. Wiederholt mit Pflicht zum Ansehen und thinking_level high, der Tokenverbrauch oben gilt fuer diesen zweiten Versuch.`];
+}
+
 /** Warnungen, die oben in der Antwort stehen, weil sie die Verlaesslichkeit betreffen. */
 function warnungen(ergebnis, plan) {
   const liste = [];
@@ -469,7 +479,13 @@ function warnungen(ergebnis, plan) {
     );
   }
   const werkzeug = Number(ergebnis.usage?.total_tool_use_tokens ?? 0);
-  if (plan.modus === 'agentic' && !ergebnis.verarbeitungsschritte && !(werkzeug > 0)) {
+  if (plan.modus === 'agentic' && videoTokens(ergebnis.usage) === 0) {
+    liste.push(
+      'Das Modell hat das Video nicht angesehen (keine Video-Tokens), auch nicht nach einem zweiten ' +
+        'Versuch. Die Antwort stammt vermutlich aus Titel, Beschreibung oder Vorwissen. Mit ' +
+        'qualitaet "gruendlich" oder einem Ausschnitt (start, end) erneut fragen.',
+    );
+  } else if (plan.modus === 'agentic' && !ergebnis.verarbeitungsschritte && !(werkzeug > 0)) {
     liste.push(
       'Im agentic-Modus gab es keinen Verarbeitungsschritt und keine Werkzeug-Tokens. Das Video wurde ' +
         'vermutlich gar nicht angesehen, die Antwort kann ausgedacht sein.',

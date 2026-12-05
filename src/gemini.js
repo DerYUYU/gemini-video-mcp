@@ -30,13 +30,14 @@ export const KETTEN = Object.freeze({
 export const QUALITAETEN = Object.freeze(Object.keys(KETTEN));
 
 /**
- * generation_config je Qualitaet. Gemessen in docs/messungen.md: weniger
- * Denken spart bei "schnell" Zeit und Tokens. max_output_tokens zaehlt bei
+ * generation_config je Qualitaet. Gemessen in docs/messungen.md: "low" sah
+ * sich ein 14-Minuten-Video gar nicht an (keine Video-Tokens, Antwort aus Titel
+ * und Beschreibung), "medium" schon. Deshalb "medium" fuer "schnell". max_output_tokens zaehlt bei
  * Gemini die Denk-Tokens mit, deshalb grosszuegig, sonst wird eine lange
  * Analyse abgeschnitten (Status "incomplete").
  */
 export const QUALITAETS_EINSTELLUNG = Object.freeze({
-  schnell: Object.freeze({ thinking_level: 'low', max_output_tokens: 16384 }),
+  schnell: Object.freeze({ thinking_level: 'medium', max_output_tokens: 16384 }),
   gruendlich: Object.freeze({ thinking_level: 'high', max_output_tokens: 32768 }),
 });
 
@@ -232,7 +233,51 @@ export function holeClient() {
  * @param {object} [p.pausen]   Nur fuer Tests kuerzer als PAUSEN_MS.
  * @param {object} [p.client]   Gemini-Client, sonst holeClient().
  */
-export async function frageVideo({
+export async function frageVideo(p) {
+  const beginn = Date.now();
+  const erst = await frageKette(p);
+  if (p.vorherige || p.processing !== 'agentic' || videoTokens(erst.usage) !== 0) return erst;
+
+  // Agentic ohne einen einzigen Video-Token: das Modell hat nur Titel oder
+  // Beschreibung gelesen. Einmal dasselbe Modell mit mehr Denken und der
+  // ausdruecklichen Pflicht zum Ansehen fragen.
+  const qualitaet = p.qualitaet ?? 'schnell';
+  const einstellung = { ...(p.einstellung ?? QUALITAETS_EINSTELLUNG[qualitaet]), thinking_level: 'high' };
+  const gesamtMs = (p.gesamtMs ?? DEFAULT_GESAMT_MS) - (Date.now() - beginn);
+  const nachgeholt = { ersteTokens: erst.tokens, ersteSekunden: erst.sekunden, modell: erst.modellAngefragt };
+  if (gesamtMs < MIN_VERSUCH_MS) return { ...erst, nachgeholt: { ...nachgeholt, versucht: false } };
+  (p.melde ?? (() => {}))('Das Modell hat das Video nicht angesehen, frage erneut mit Pflicht zum Ansehen.');
+  log(`${erst.modellAngefragt}: keine Video-Tokens im agentic-Modus, wiederhole mit thinking_level high.`);
+  try {
+    const zweit = await frageKette({
+      ...p,
+      modell: erst.modellAngefragt,
+      einstellung,
+      gesamtMs,
+      prompt: `${p.prompt}\n\n${PFLICHT_ZUM_ANSEHEN}`,
+    });
+    return { ...zweit, nachgeholt: { ...nachgeholt, versucht: true } };
+  } catch (fehler) {
+    if (fehler?.code === 'abgebrochen') throw fehler;
+    return { ...erst, nachgeholt: { ...nachgeholt, versucht: true, fehler: kurz(fehler?.message ?? String(fehler), 200) } };
+  }
+}
+
+/** Zusatz fuer den zweiten Versuch, wenn das Video nicht angesehen wurde. */
+export const PFLICHT_ZUM_ANSEHEN =
+  'Sieh dir das Video selbst an, bevor du antwortest. Titel, Beschreibung oder Vorwissen reichen nicht.';
+
+/**
+ * Video-Tokens aus der Werkzeugnutzung. null, wenn die API keine Aufteilung
+ * nach Art liefert: dann laesst sich nichts schliessen.
+ */
+export function videoTokens(usage) {
+  const liste = usage?.tool_use_tokens_by_modality;
+  if (!Array.isArray(liste)) return null;
+  return liste.filter((e) => e?.modality === 'video').reduce((n, e) => n + Number(e.tokens ?? 0), 0);
+}
+
+async function frageKette({
   url,
   prompt,
   processing,
