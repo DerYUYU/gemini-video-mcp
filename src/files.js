@@ -80,7 +80,7 @@ export async function ladeHoch(
     );
   }
 
-  return { name: fertig.name, uri: fertig.uri, mimeTyp: fertig.mimeType || mimeTyp };
+  return { name: fertig.name, uri: fertig.uri, mimeTyp: fertig.mimeType || mimeTyp, dauerS: dauerAusMetadaten(fertig) };
 }
 
 /**

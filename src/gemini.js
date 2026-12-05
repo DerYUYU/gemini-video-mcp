@@ -14,7 +14,13 @@ import { setTimeout as warte } from 'node:timers/promises';
 import { GoogleGenAI } from '@google/genai';
 import { kurz } from './hilfen.js';
 
-export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * Hoechstdauer eines einzelnen Versuchs. Die laengste erfolgreiche Antwort im
+ * Ende-zu-Ende-Test vom 05.12.2026 brauchte 351 s (3.8-flash, Instagram-Reel
+ * bei Ueberlast). 7 Minuten lassen dafuer Luft; mit 10 Minuten verbrauchte ein
+ * haengender Versuch zwei Drittel der Gesamtfrist.
+ */
+export const DEFAULT_TIMEOUT_MS = 7 * 60 * 1000;
 
 /**
  * Ausweichketten je Qualitaetsstufe (Stand 05.12.2026, gemessen im kostenlosen
@@ -234,39 +240,99 @@ export function holeClient() {
  * @param {'youtube'|'instagram'|'lokal'} [p.quelle]  Fuer passende Fehlermeldungen.
  * @param {number} [p.timeoutMs]  Hoechstdauer eines Versuchs.
  * @param {number} [p.gesamtMs]   Hoechstdauer des ganzen Aufrufs.
+ * @param {number} [p.fristBis]   Zeitpunkt (ms), bis zu dem alles fertig sein muss; geht gesamtMs vor.
  * @param {AbortSignal} [p.signal]  Abbruch durch den MCP-Client.
  * @param {(text: string) => void} [p.melde]  Kettenereignisse fuer den Fortschritt.
  * @param {object} [p.pausen]   Nur fuer Tests kuerzer als PAUSEN_MS.
  * @param {object} [p.client]   Gemini-Client, sonst holeClient().
  */
 export async function frageVideo(p) {
-  const beginn = Date.now();
-  const erst = await frageKette(p);
+  const fristBis = p.fristBis ?? Date.now() + (p.gesamtMs ?? DEFAULT_GESAMT_MS);
+  // Ein Protokoll fuer beide Durchlaeufe, damit der Kopf jeden Versuch zeigt.
+  const protokoll = [];
+  const erst = await frageKette({ ...p, fristBis, protokoll });
   if (p.vorherige || p.processing !== 'agentic' || videoTokens(erst.usage) !== 0) return erst;
 
   // Agentic ohne einen einzigen Video-Token: das Modell hat nur Titel oder
-  // Beschreibung gelesen. Einmal dasselbe Modell mit mehr Denken und der
-  // ausdruecklichen Pflicht zum Ansehen fragen.
+  // Beschreibung gelesen. Eine solche Antwort sieht aus wie eine Analyse, ist
+  // aber ausgedacht. Grosse Modelle bekommen einen zweiten Versuch mit mehr
+  // Denken und der Pflicht zum Ansehen; das Lite-Modell sah im Test auch dann
+  // nicht hin, dort gleich ein klarer Fehler.
   const qualitaet = p.qualitaet ?? STANDARD_QUALITAET;
-  const einstellung = { ...(p.einstellung ?? QUALITAETS_EINSTELLUNG[qualitaet]), thinking_level: 'high' };
-  const gesamtMs = (p.gesamtMs ?? DEFAULT_GESAMT_MS) - (Date.now() - beginn);
   const nachgeholt = { ersteTokens: erst.tokens, ersteSekunden: erst.sekunden, modell: erst.modellAngefragt };
-  if (gesamtMs < MIN_VERSUCH_MS) return { ...erst, nachgeholt: { ...nachgeholt, versucht: false } };
+  if (/lite/i.test(erst.modellAngefragt) || fristBis - Date.now() < MIN_VERSUCH_MS) {
+    throw nichtAngesehen({ qualitaet, letzte: erst, protokoll, versuche: 1 });
+  }
   (p.melde ?? (() => {}))('Das Modell hat das Video nicht angesehen, frage erneut mit Pflicht zum Ansehen.');
   log(`${erst.modellAngefragt}: keine Video-Tokens im agentic-Modus, wiederhole mit thinking_level high.`);
-  try {
-    const zweit = await frageKette({
-      ...p,
-      modell: erst.modellAngefragt,
-      einstellung,
-      gesamtMs,
-      prompt: `${p.prompt}\n\n${PFLICHT_ZUM_ANSEHEN}`,
-    });
-    return { ...zweit, nachgeholt: { ...nachgeholt, versucht: true } };
-  } catch (fehler) {
-    if (fehler?.code === 'abgebrochen') throw fehler;
-    return { ...erst, nachgeholt: { ...nachgeholt, versucht: true, fehler: kurz(fehler?.message ?? String(fehler), 200) } };
+  protokoll.push({ art: 'marke', text: 'kein Video angesehen, zweiter Durchlauf mit Pflicht zum Ansehen' });
+  const einstellung = { ...(p.einstellung ?? QUALITAETS_EINSTELLUNG[qualitaet]), thinking_level: 'high' };
+  const zweit = await frageKette({
+    ...p,
+    fristBis,
+    protokoll,
+    modell: erst.modellAngefragt,
+    einstellung,
+    prompt: `${p.prompt}\n\n${PFLICHT_ZUM_ANSEHEN}`,
+  });
+  if (videoTokens(zweit.usage) === 0) throw nichtAngesehen({ qualitaet, letzte: zweit, protokoll, versuche: 2 });
+  return { ...zweit, nachgeholt: { ...nachgeholt, versucht: true } };
+}
+
+/**
+ * Fehler statt ausgedachter Analyse. Der Rat haengt davon ab, ob schon
+ * "gruendlich" lief und ob das Ausweichen auf ein kleines Modell schuld war.
+ */
+function nichtAngesehen({ qualitaet, letzte, protokoll, versuche }) {
+  const modell = letzte.modellAngefragt;
+  const ausgewichen = (letzte.uebersprungen ?? []).length > 0 || /lite/i.test(modell);
+  const teile = [
+    `Gemini hat das Video nicht angesehen: ${modell} lieferte ${versuche === 2 ? 'auch im zweiten Versuch ' : ''}` +
+      'keinen einzigen Video-Token, die Antwort waere aus Titel, Beschreibung oder Vorwissen ausgedacht. ' +
+      'Deshalb keine Analyse.',
+  ];
+  if (ausgewichen) {
+    teile.push(
+      'Die groesseren Modelle waren gerade nicht verfuegbar (siehe Versuche). In einigen Minuten erneut fragen; ' +
+        'ueberlastete Modelle sind meist nach wenigen Minuten wieder frei.',
+    );
   }
+  teile.push(
+    qualitaet === 'gruendlich'
+      ? 'Alternativ einen Ausschnitt mit "start" und "end" (bis 5 Minuten) waehlen: der statische Modus sieht jedes Bild.'
+      : 'Alternativ mit qualitaet "gruendlich" fragen oder einen Ausschnitt mit "start" und "end" (bis 5 Minuten) waehlen.',
+  );
+  const liste = beschreibeVersuche(protokoll);
+  if (liste) teile.push(`Versuche: ${liste}.`);
+  return new FehlerGemini(teile.join(' '), 'video_nicht_angesehen');
+}
+
+/** Gruende fuer Pausen im Protokoll. */
+const PAUSE_GRUND = {
+  runde: 'vor der naechsten Runde',
+  minute: 'Minutenlimit',
+  netz: 'nach Verbindungsabbruch',
+  zugriff: 'nach Zugriffsfehler',
+};
+
+/**
+ * Macht aus dem Protokoll eine Zeile: jeder Versuch mit Ausgang und Dauer,
+ * jede Pause, jedes Warten auf einen freien Platz. Leer, wenn es nur einen
+ * Versuch ohne Wartezeit gab.
+ */
+export function beschreibeVersuche(protokoll = []) {
+  const versuche = protokoll.filter((e) => e.art === 'versuch');
+  if (versuche.length <= 1 && protokoll.length === versuche.length) return '';
+  return protokoll
+    .map((e) => {
+      if (e.art === 'pause') return `Pause ${e.sekunden} s (${PAUSE_GRUND[e.grund] ?? e.grund})`;
+      if (e.art === 'platz') return `${e.sekunden} s auf einen freien Platz gewartet`;
+      if (e.art === 'marke') return e.text;
+      if (e.ergebnis === 'antwort') return `${e.modell} Antwort nach ${e.sekunden} s`;
+      if (e.ergebnis === 'timeout') return `${e.modell} keine Antwort, Frist nach ${e.sekunden} s`;
+      return `${e.modell} ${e.text} nach ${e.sekunden} s`;
+    })
+    .join('; ');
 }
 
 /** Zusatz fuer den zweiten Versuch, wenn das Video nicht angesehen wurde. */
@@ -298,6 +364,8 @@ async function frageKette({
   quelle = 'youtube',
   timeoutMs = DEFAULT_TIMEOUT_MS,
   gesamtMs = DEFAULT_GESAMT_MS,
+  fristBis,
+  protokoll = [],
   signal,
   melde = () => {},
   pausen = PAUSEN_MS,
@@ -331,7 +399,8 @@ async function frageKette({
     ereignis,
     timeoutMs,
     pausen,
-    frist: Date.now() + gesamtMs,
+    frist: fristBis ?? Date.now() + gesamtMs,
+    protokoll,
   };
 
   /** Letzter Ausgang je Modell, in der Reihenfolge des Scheiterns. */
@@ -401,6 +470,7 @@ async function frageKette({
       `Runde ${runde} ohne Antwort, ueberlastet: ${ueberlastet.join(', ')}. ` +
         `Naechste Runde in ${Math.round(pause / 1000)} s.`,
     );
+    protokoll.push({ art: 'pause', grund: 'runde', sekunden: Math.round(pause / 1000) });
     try {
       await warte(pause, undefined, { signal });
     } catch {
@@ -422,7 +492,16 @@ async function frageKette({
       ereignis(`${modellName} hat eine leere Antwort geliefert, versuche das naechste Modell.`);
       return null;
     }
-    return ergebnis({ antwort, text, modellName, sekunden, zustand: zustandJetzt, runde, gespeichert: anfrage.store });
+    return ergebnis({
+      antwort,
+      text,
+      modellName,
+      sekunden,
+      zustand: zustandJetzt,
+      runde,
+      gespeichert: anfrage.store,
+      versuche: protokoll,
+    });
   }
 }
 
@@ -447,7 +526,7 @@ function vermerkeSperren(kette, zustand) {
  * bei Abbruch, sonst liefert es Antwort oder Fehlerklasse samt Laufzeit.
  */
 async function versucheModell(modellName, anfrage, kontext) {
-  const { client, signal, pausen, ereignis } = kontext;
+  const { client, signal, pausen, ereignis, protokoll } = kontext;
   const schon = new Set();
   for (;;) {
     const rest = restMs(kontext);
@@ -465,6 +544,9 @@ async function versucheModell(modellName, anfrage, kontext) {
       if (signal?.aborted) throw abgebrochen();
       return { klasse: { art: 'timeout', weiter: false, sekunden: sekundenSeit(beginn) } };
     }
+    const platz = sekundenSeit(beginn);
+    if (platz >= 1) protokoll.push({ art: 'platz', sekunden: platz });
+    const anfrageBeginn = Date.now();
 
     let antwort;
     let fehler;
@@ -487,13 +569,23 @@ async function versucheModell(modellName, anfrage, kontext) {
       // Vor jeder Wartezeit freigeben, damit andere Aufrufe nicht blockieren.
       begrenzer.gib();
     }
-    if (antwort) return { antwort, sekunden: sekundenSeit(beginn) };
+    if (antwort) {
+      protokoll.push({ art: 'versuch', modell: modellName, ergebnis: 'antwort', sekunden: sekundenSeit(anfrageBeginn) });
+      return { antwort, sekunden: sekundenSeit(beginn) };
+    }
 
     if (signal?.aborted) throw abgebrochen();
     const sekunden = sekundenSeit(beginn);
     const k = frist.aborted
       ? { art: 'timeout', status: null, fehler, sekunden }
       : { ...klassifiziere(fehler), fehler, sekunden };
+    protokoll.push({
+      art: 'versuch',
+      modell: modellName,
+      ergebnis: k.art,
+      text: beschreibe(k).text,
+      sekunden: sekundenSeit(anfrageBeginn),
+    });
 
     if (k.art === 'netz') {
       const text = `${modellName}: Verbindung nach ${sekunden} s abgebrochen (${ursachenCode(fehler)}), neuer Versuch.`;
@@ -517,6 +609,7 @@ async function versucheModell(modellName, anfrage, kontext) {
     if (schon.has(art) || restMs(kontext) < ms + MIN_VERSUCH_MS) return false;
     schon.add(art);
     if (text) ereignis(text);
+    protokoll.push({ art: 'pause', grund: art, sekunden: Math.round(ms / 1000) });
     try {
       await warte(ms, undefined, { signal });
     } catch {
@@ -534,7 +627,7 @@ function abgebrochen() {
   return new FehlerGemini('Die Analyse wurde abgebrochen, bevor Gemini geantwortet hat.', 'abgebrochen');
 }
 
-function ergebnis({ antwort, text, modellName, sekunden, zustand, runde, gespeichert = false }) {
+function ergebnis({ antwort, text, modellName, sekunden, zustand, runde, gespeichert = false, versuche = [] }) {
   const usage = antwort.usage ?? {};
   const schritte = Array.isArray(antwort.steps) ? antwort.steps : [];
   return {
@@ -554,6 +647,7 @@ function ergebnis({ antwort, text, modellName, sekunden, zustand, runde, gespeic
       .filter(([m]) => m !== modellName)
       .map(([m, k]) => ({ modell: m, ...beschreibe(k) })),
     runden: runde,
+    versuche,
     // Nur gespeicherte Interaktionen lassen sich fuer Folgefragen nutzen.
     interaktionId: gespeichert && typeof antwort.id === 'string' ? antwort.id : null,
   };
@@ -740,7 +834,7 @@ function beschreibe(k) {
   }
 }
 
-function ketteErschoepft(zustand, runden, { url, quelle }, zusatz) {
+function ketteErschoepft(zustand, runden, { url, quelle, protokoll }, zusatz) {
   const eintraege = [...zustand];
   const echte = eintraege.filter(([, k]) => k.art !== 'alias');
 
@@ -752,6 +846,8 @@ function ketteErschoepft(zustand, runden, { url, quelle }, zusatz) {
   const liste = eintraege.map(([m, k]) => `${m}: ${beschreibe(k).text}`).join('; ');
   const teile = [`Kein Modell der Kette hat geantwortet (${runden} ${runden === 1 ? 'Runde' : 'Runden'}). ${liste}.`];
   if (zusatz) teile.push(zusatz);
+  const versuche = beschreibeVersuche(protokoll);
+  if (versuche) teile.push(`Versuche: ${versuche}.`);
   const arten = new Set(echte.map(([, k]) => k.art));
   if (arten.has('ueberlastet')) {
     teile.push('Ueberlastung ist voruebergehend und kein Kontingentproblem, in einigen Minuten erneut versuchen.');

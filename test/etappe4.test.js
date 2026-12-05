@@ -186,11 +186,60 @@ test('agentic ohne Video-Tokens: einmal dasselbe Modell mit Pflicht zum Ansehen 
   assert.doesNotMatch(text, /\*\*Warnung:\*\*/);
 });
 
-test('agentic, auch der zweite Versuch ohne Video-Tokens: Warnung oben', async () => {
+test('agentic, auch der zweite Versuch ohne Video-Tokens: Fehler statt ausgedachter Analyse', async () => {
   const modelle = { [M1]: [okAntwort(M1, 'a', OHNE_VIDEO), okAntwort(M1, 'b', OHNE_VIDEO)] };
-  const { bodies, text } = await frage({ prompt: 'x' }, { modelle });
-  assert.equal(bodies.length, 2);
-  assert.match(text, /^> \*\*Warnung:\*\* Das Modell hat das Video nicht angesehen/);
+  await assert.rejects(frage({ prompt: 'x' }, { modelle }), (f) => {
+    assert.equal(f.code, 'video_nicht_angesehen');
+    assert.match(f.message, /auch im zweiten Versuch keinen einzigen Video-Token/);
+    // Schon gruendlich: nicht zu gruendlich raten, sondern Ausschnitt.
+    assert.doesNotMatch(f.message, /qualitaet "gruendlich"/);
+    assert.match(f.message, /Ausschnitt mit "start" und "end"/);
+    assert.match(f.message, /Versuche: .*kein Video angesehen, zweiter Durchlauf/);
+    return true;
+  });
+  const [S1] = KETTEN.schnell;
+  const schnell = { [S1]: [okAntwort(S1, 'a', OHNE_VIDEO), okAntwort(S1, 'b', OHNE_VIDEO)] };
+  await assert.rejects(frage({ prompt: 'x', qualitaet: 'schnell' }, { modelle: schnell }), /mit qualitaet "gruendlich" fragen/);
+});
+
+test('Lite antwortet nach Ausweichen ohne Video: sofort Fehler, kein zweiter Lite-Versuch', async () => {
+  const kette = KETTEN[STANDARD_QUALITAET];
+  const lite = kette.at(-1);
+  const modelle = Object.fromEntries(kette.slice(0, -1).map((m) => [m, [fehlerAntwort(503, 'overloaded')]]));
+  modelle[lite] = [okAntwort(lite, 'ausgedacht', OHNE_VIDEO)];
+  const server = await starteTestserver({ modelle });
+  try {
+    await assert.rejects(
+      analyseVideo({ url: URL, prompt: 'x' }, { client: server.client, pausen: { ...KURZE_PAUSEN, runden: [] }, holeTitel: async () => null }),
+      (f) => {
+        assert.equal(f.code, 'video_nicht_angesehen');
+        assert.match(f.message, /In einigen Minuten erneut fragen/);
+        assert.match(f.message, new RegExp(`Versuche: ${kette[0]} ueberlastet \\(HTTP 503\\) nach \\d+ s;`));
+        return true;
+      },
+    );
+    assert.equal(server.interaktionen().filter((a) => a.body.model === lite).length, 1);
+  } finally {
+    await server.schliessen();
+  }
+});
+
+test('Kopf zeigt jeden Versuch samt Pause, ein einzelner Versuch bleibt ohne Zeile', async () => {
+  const modelle = { [M1]: [fehlerAntwort(503, 'overloaded')], [M2]: [okAntwort(M2)] };
+  const { text } = await frage({ prompt: 'x' }, { modelle });
+  assert.match(text, new RegExp(`\\*\\*Versuche:\\*\\* ${M1} ueberlastet \\(HTTP 503\\) nach \\d+ s; ${M2} Antwort nach \\d+ s`));
+  hebeSperrenAuf();
+  const einfach = await frage({ prompt: 'x' });
+  assert.doesNotMatch(einfach.text, /\*\*Versuche:\*\*/);
+});
+
+test('Kopf zeigt die Vorbereitung mit Download und Upload', () => {
+  const text = formatiere({
+    text: 't',
+    tokens: 1,
+    meta: { url: 'u', modus: 'agentic', hinweise: [], vorbereitung: { download: 9, upload: 6 }, versuche: '' },
+  });
+  assert.match(text, /\*\*Vorbereitung:\*\* Download 9 s, Upload und Verarbeitung bei Google 6 s/);
 });
 
 test('static und Folgefrage werden nicht wiederholt, auch ohne Video-Tokens', async () => {
@@ -199,4 +248,12 @@ test('static und Folgefrage werden nicht wiederholt, auch ohne Video-Tokens', as
   const folge = await frage({ prompt: 'x', folgefrage_zu: 'v1_abc' }, { modelle: { [M1]: [okAntwort(M1, 'a', OHNE_VIDEO)] } });
   assert.equal(folge.bodies.length, 1);
   assert.doesNotMatch(folge.text, /Warnung/);
+});
+
+test('Upload liefert die Dauer aus den Metadaten, weil yt-dlp bei Instagram "NA" meldet', async () => {
+  const { ladeHoch } = await import('../src/files.js');
+  const fertig = { name: 'files/ig', state: 'ACTIVE', uri: 'https://g/files/ig', mimeType: 'video/mp4', videoMetadata: { videoDuration: '32s' } };
+  const client = { files: { upload: async () => fertig, get: async () => fertig } };
+  const h = await ladeHoch('egal.mp4', 'video/mp4', 'instagram-X-1', { client });
+  assert.equal(h.dauerS, 32);
 });

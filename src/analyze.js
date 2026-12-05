@@ -10,7 +10,7 @@ import { DEFAULT_PROMPT, SYSTEM_ANWEISUNG, mitZeitrahmen } from './prompt.js';
 import {
   frageVideo,
   holeClient,
-  videoTokens,
+  beschreibeVersuche,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_GESAMT_MS,
   QUALITAETEN,
@@ -148,6 +148,10 @@ export async function analyseVideo(
     quelle: plattform,
     timeoutMs: zahlAusUmgebung('GEMINI_TIMEOUT_MS', DEFAULT_TIMEOUT_MS),
     gesamtMs: zahlAusUmgebung('GEMINI_GESAMT_TIMEOUT_MS', DEFAULT_GESAMT_MS),
+    // Die Gesamtfrist zaehlt ab Beginn des Aufrufs, Download und Instagram-
+    // Upload eingeschlossen. Nur der lokale Weg setzt sie nach dem Upload neu,
+    // weil eine grosse Datei dafuer eigene 30 Minuten hat.
+    fristBis: beginn + zahlAusUmgebung('GEMINI_GESAMT_TIMEOUT_MS', DEFAULT_GESAMT_MS),
     signal,
     melde,
     speichern: args.fuer_folgefragen === true,
@@ -213,6 +217,8 @@ export async function analyseVideo(
           : `${start !== null ? alsZeitcode(start) : 'Anfang'} - ${end !== null ? alsZeitcode(end) : 'Ende'}`,
       warnungen: warnungen(ergebnis, plan),
       hinweise: [...hinweise, ...nachholHinweis(ergebnis)],
+      versuche: beschreibeVersuche(ergebnis.versuche),
+      vorbereitung: ergebnis.vorbereitung ?? null,
       kopie: ergebnis.bereitstellung
         ? { wiederverwendet: ergebnis.bereitstellung.wiederverwendet, ablauf: ergebnis.bereitstellung.ablauf }
         : null,
@@ -254,8 +260,11 @@ async function frageInstagram({ url, anfrage }) {
 
   try {
     melde('Lade das Instagram-Video mit yt-dlp herunter.');
+    let seit = Date.now();
     download = await ladeInstagramVideo(url, { signal });
+    const vorbereitung = { download: sekundenSeit(seit) };
     melde('Lade das Video zur Gemini Files API hoch.');
+    seit = Date.now();
     const name = `${INSTAGRAM_PRAEFIX}${kennung ? `${kennung}-` : ''}${Date.now()}`;
     const hochgeladen = await ladeHoch(download.pfad, download.mimeTyp, name, {
       client,
@@ -265,10 +274,12 @@ async function frageInstagram({ url, anfrage }) {
       },
     });
     bereit = true;
+    vorbereitung.upload = sekundenSeit(seit);
 
-    const { anfrage: a, plan } = fuerKurzclip(anfrage, download.dauerS);
+    // yt-dlp kennt bei Instagram meist keine Dauer ("NA"), die Files API schon.
+    const { anfrage: a, plan } = fuerKurzclip(anfrage, download.dauerS ?? hochgeladen.dauerS);
     const antwort = await frageVideo({ ...a, client, url: hochgeladen.uri, mimeTyp: hochgeladen.mimeTyp });
-    return { ...antwort, instagramKopie: 'neu', plan };
+    return { ...antwort, instagramKopie: 'neu', plan, vorbereitung };
   } finally {
     // Eine fertige Kopie bleibt fuer Folgefragen liegen, das Aufraeumen nimmt
     // sie nach einer Stunde mit. Nur eine unfertige wird sofort geloescht.
@@ -417,11 +428,15 @@ function pruefeFps(wert) {
  */
 async function frageLokal({ datei, anfrage }) {
   const { melde, signal, client } = anfrage;
+  const seit = Date.now();
   const bereit = await mitAbbruch(stelleBereit(datei, melde, { client }), signal);
+  const vorbereitung = bereit.wiederverwendet ? null : { upload: sekundenSeit(seit) };
   melde('Datei ist bereit, Analyse laeuft.');
   const { anfrage: a, plan } = fuerKurzclip(anfrage, bereit.dauerS);
-  const antwort = await frageVideo({ ...a, url: bereit.uri, mimeTyp: bereit.mimeTyp });
-  return { ...antwort, bereitstellung: bereit, plan };
+  // Die Gesamtfrist gilt hier ab jetzt, der Upload hat seine eigene Frist.
+  const fristBis = Date.now() + anfrage.gesamtMs;
+  const antwort = await frageVideo({ ...a, fristBis, url: bereit.uri, mimeTyp: bereit.mimeTyp });
+  return { ...antwort, bereitstellung: bereit, plan, vorbereitung };
 }
 
 /**
@@ -472,8 +487,6 @@ function nachholHinweis({ nachgeholt }) {
   if (!nachgeholt) return [];
   const zahl = (n) => Number(n ?? 0).toLocaleString('de-DE');
   const erster = `Der erste Versuch (${nachgeholt.modell}, ${zahl(nachgeholt.ersteTokens)} Tokens) hat das Video nicht angesehen`;
-  if (!nachgeholt.versucht) return [`${erster}, fuer einen zweiten reichte die Zeit nicht.`];
-  if (nachgeholt.fehler) return [`${erster}, der zweite scheiterte: ${nachgeholt.fehler}`];
   return [`${erster}. Wiederholt mit Pflicht zum Ansehen und thinking_level high, der Tokenverbrauch oben gilt fuer diesen zweiten Versuch.`];
 }
 
@@ -488,13 +501,9 @@ function warnungen(ergebnis, plan) {
     );
   }
   const werkzeug = Number(ergebnis.usage?.total_tool_use_tokens ?? 0);
-  if (plan.modus === 'agentic' && videoTokens(ergebnis.usage) === 0) {
-    liste.push(
-      'Das Modell hat das Video nicht angesehen (keine Video-Tokens), auch nicht nach einem zweiten ' +
-        'Versuch. Die Antwort stammt vermutlich aus Titel, Beschreibung oder Vorwissen. Mit ' +
-        'qualitaet "gruendlich" oder einem Ausschnitt (start, end) erneut fragen.',
-    );
-  } else if (plan.modus === 'agentic' && !ergebnis.verarbeitungsschritte && !(werkzeug > 0)) {
+  // Ohne einen einzigen Video-Token wirft frageVideo schon einen Fehler. Hier
+  // bleibt der Fall, dass die API gar keine Aufteilung nach Art liefert.
+  if (plan.modus === 'agentic' && !ergebnis.verarbeitungsschritte && !(werkzeug > 0)) {
     liste.push(
       'Im agentic-Modus gab es keinen Verarbeitungsschritt und keine Werkzeug-Tokens. Das Video wurde ' +
         'vermutlich gar nicht angesehen, die Antwort kann ausgedacht sein.',
@@ -614,6 +623,8 @@ export function formatiere({ text, tokens, meta }) {
     `**Modell:** ${modellZeile(meta)}`,
     `**Tokenverbrauch:** ${tokenZeile(tokens, meta.usage)}`,
     dauerZeile(meta),
+    meta.vorbereitung ? `**Vorbereitung:** ${vorbereitungText(meta.vorbereitung)}` : null,
+    meta.versuche ? `**Versuche:** ${meta.versuche}` : null,
     meta.interaktionId ? `**Interaktion:** ${meta.interaktionId} (fuer Folgefragen als folgefrage_zu angeben)` : null,
   ].filter(Boolean);
 
@@ -621,6 +632,17 @@ export function formatiere({ text, tokens, meta }) {
   const oben = warnungen.length ? `${warnungen.join('\n>\n')}\n\n` : '';
 
   return `${oben}${kopf.join('\n')}\n\n---\n\n${INHALTSZEILE}\n\n${text}${fuss}`;
+}
+
+function vorbereitungText({ download, upload }) {
+  const teile = [];
+  if (download !== undefined) teile.push(`Download ${download} s`);
+  if (upload !== undefined) teile.push(`Upload und Verarbeitung bei Google ${upload} s`);
+  return teile.join(', ');
+}
+
+function sekundenSeit(beginn) {
+  return Math.round((Date.now() - beginn) / 1000);
 }
 
 function modellZeile({ modellAngefragt, modellGemeldet, qualitaet }) {
