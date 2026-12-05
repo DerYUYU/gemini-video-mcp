@@ -28,7 +28,13 @@ const INSTAGRAM_HOSTS = new Set([
  * hinausgeht.
  */
 const INSTAGRAM_PFADE =
-  /^\/(?:([A-Za-z0-9._]{1,60})\/)?(reel|reels|p|tv|share)\/([A-Za-z0-9_-]{1,64})$/;
+  /^\/(?:([A-Za-z0-9._]{1,60})\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]{1,64})$/;
+
+/**
+ * Geteilte Links: /share/KENNUNG, /share/reel/KENNUNG, /share/p/KENNUNG. Die
+ * Kennung ist eine Weiterleitung, nicht die Beitragskennung.
+ */
+const INSTAGRAM_SHARE = /^\/share\/(?:(reel|p)\/)?([A-Za-z0-9_-]{1,64})$/;
 
 /**
  * Bestimmt Plattform und normalisierte URL.
@@ -85,6 +91,13 @@ export function erkenneQuelle(eingabe) {
  */
 export function pruefeInstagramUrl(u, roh) {
   const pfad = u.pathname.replace(/\/+$/, '');
+
+  const geteilt = pfad.match(INSTAGRAM_SHARE);
+  if (geteilt) {
+    const [, unterart, id] = geteilt;
+    return { url: `https://www.instagram.com/share/${unterart ? `${unterart}/` : ''}${id}/`, id, art: 'share' };
+  }
+
   const treffer = pfad.match(INSTAGRAM_PFADE);
 
   if (!treffer) {
@@ -95,20 +108,40 @@ export function pruefeInstagramUrl(u, roh) {
     );
   }
 
-  const [, benutzer, art, id] = treffer;
+  const [, , art, id] = treffer;
 
   // Die URL wird aus den geprueften Bestandteilen neu zusammengesetzt, statt
   // den Pfad der Eingabe zu uebernehmen. Tracking-Parameter fallen damit weg.
-  //
-  // Ausnahme "share": diese Kennungen sind Weiterleitungen und nicht mit der
-  // Beitragskennung identisch, deshalb bleibt die Form hier erhalten und
-  // yt-dlp loest sie selbst auf.
-  const url =
-    art === 'share'
-      ? `https://www.instagram.com/${benutzer ? `${benutzer}/` : ''}share/${id}/`
-      : `https://www.instagram.com/${art}/${id}/`;
+  return { url: `https://www.instagram.com/${art}/${id}/`, id, art };
+}
 
-  return { url, id, art };
+/**
+ * Loest einen geteilten Link (/share/...) ueber die Weiterleitung auf, ohne
+ * ihr zu folgen. Das Ziel muss wieder ein Beitrag nach demselben Muster sein,
+ * sonst (Login-Seite, Fehler, Zeitueberschreitung) bleibt der Link unveraendert
+ * und yt-dlp versucht es selbst.
+ *
+ * @param {string} url  Bereits gepruefte share-URL.
+ * @param {{fetchFn?: typeof fetch, timeoutMs?: number, signal?: AbortSignal}} [opt]
+ * @returns {Promise<string>}
+ */
+export async function loeseInstagramShareAuf(url, { fetchFn = fetch, timeoutMs = 5000, signal } = {}) {
+  try {
+    const frist = AbortSignal.timeout(timeoutMs);
+    const antwort = await fetchFn(url, {
+      redirect: 'manual',
+      signal: signal ? AbortSignal.any([signal, frist]) : frist,
+    });
+    await antwort.body?.cancel?.().catch(() => {});
+    const ziel = antwort.headers.get('location');
+    if (antwort.status < 300 || antwort.status >= 400 || !ziel) return url;
+    const u = new URL(ziel, url);
+    if (!INSTAGRAM_HOSTS.has(u.hostname.toLowerCase())) return url;
+    const beitrag = pruefeInstagramUrl(u, ziel);
+    return beitrag.art === 'share' ? url : beitrag.url;
+  } catch {
+    return url;
+  }
 }
 
 export { FehlerUrl };

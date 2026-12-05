@@ -141,10 +141,19 @@ export function stelleBereit(datei, melde = () => {}, { client } = {}) {
     const vorhanden = await findeHochgeladene(datei.pfad, client);
     const passend = vorhanden
       .filter((f) => f.displayName === name && f.sizeBytes === String(datei.groesse) && brauchbar(f))
-      .sort((a, b) => Date.parse(b.expirationTime ?? 0) - Date.parse(a.expirationTime ?? 0))[0];
+      // Fertige Kopien zuerst, dann die mit der laengsten Restlaufzeit.
+      .sort(
+        (a, b) =>
+          (b.state === 'ACTIVE') - (a.state === 'ACTIVE') ||
+          Date.parse(b.expirationTime ?? 0) - Date.parse(a.expirationTime ?? 0),
+      )[0];
 
-    // Veraltete Versionen derselben Datei belegen nur Speicher im Projekt.
-    for (const f of vorhanden) if (f !== passend) await loescheDatei(f.name, client);
+    // Nur Kopien anderer Versionen derselben Datei loeschen, dazu gescheiterte.
+    // Eine Kopie derselben Version kann gerade ein anderer Server-Prozess
+    // hochladen oder benutzen, sie bleibt.
+    for (const f of vorhanden) {
+      if (f.displayName !== name || f.state === 'FAILED') await loescheDatei(f.name, client);
+    }
 
     if (passend?.state === 'ACTIVE' && passend.uri) {
       melde('Bereits hochgeladene Datei gefunden, kein neuer Upload noetig.');
@@ -152,10 +161,10 @@ export function stelleBereit(datei, melde = () => {}, { client } = {}) {
     }
 
     if (passend) {
+      // Womoeglich der Upload eines anderen Prozesses: nur warten, nie loeschen.
       melde('Datei liegt schon bei Google und wird noch verarbeitet, warte darauf.');
-      const fertig = await warteAufAktiv(client, passend, verarbeitungTimeout());
+      const fertig = await warteAufAktiv(client, passend, verarbeitungTimeout(), { loeschenBeiFehler: false });
       if (!fertig.uri) {
-        await loescheDatei(fertig.name, client);
         throw new FehlerGemini('Die hochgeladene Datei hat keine URI erhalten.', 'upload_unvollstaendig');
       }
       return ergebnis(fertig, datei, true);

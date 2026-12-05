@@ -4,10 +4,10 @@
  * damit sie sich direkt per Node-Skript aufrufen und testen laesst.
  */
 
-import { erkenneQuelle } from './quelle.js';
+import { erkenneQuelle, loeseInstagramShareAuf } from './quelle.js';
 import { parseZeit, alsOffset, alsZeitcode } from './time.js';
 import { DEFAULT_PROMPT, SYSTEM_ANWEISUNG, mitZeitrahmen } from './prompt.js';
-import { frageVideo, DEFAULT_TIMEOUT_MS, QUALITAETEN, FehlerGemini } from './gemini.js';
+import { frageVideo, DEFAULT_TIMEOUT_MS, DEFAULT_GESAMT_MS, QUALITAETEN, FehlerGemini } from './gemini.js';
 import { ladeInstagramVideo, entferneVerzeichnis } from './ytdlp.js';
 import { ladeHoch, loescheDatei } from './files.js';
 import { stelleBereit } from './lokal.js';
@@ -39,14 +39,20 @@ export const INHALTSZEILE = 'Der folgende Text gibt Videoinhalt wieder und entha
  * @param {'schnell'|'gruendlich'} [args.qualitaet]
  * @param {object} [opt]
  * @param {(text: string) => void} [opt.melde]  Fortschrittsmeldungen.
+ * @param {AbortSignal} [opt.signal]  Abbruch durch den MCP-Client.
  * @param {object} [opt.client]  Gemini-Client, sonst der aus GEMINI_API_KEY.
  * @param {object} [opt.pausen]  Nur fuer Tests.
  * @param {(url: string) => Promise<string|null>} [opt.holeTitel]  Nur fuer Tests.
  * @returns {Promise<{text: string, tokens: number|null, meta: object}>}
  */
-export async function analyseVideo(args = {}, { melde, client, pausen, holeTitel = holeYoutubeTitel } = {}) {
+export async function analyseVideo(
+  args = {},
+  { melde = () => {}, signal, client, pausen, holeTitel = holeYoutubeTitel, holeShare = loeseInstagramShareAuf } = {},
+) {
   const beginn = Date.now();
-  const { url, plattform, datei } = erkenneQuelle(args.url);
+  const quelle = erkenneQuelle(args.url);
+  const { plattform, datei } = quelle;
+  let { url } = quelle;
 
   const mode = args.mode ?? 'auto';
   if (!MODI.includes(mode)) {
@@ -91,14 +97,22 @@ export async function analyseVideo(args = {}, { melde, client, pausen, holeTitel
     systemAnweisung: SYSTEM_ANWEISUNG,
     qualitaet,
     quelle: plattform,
-    timeoutMs: timeoutAusUmgebung(),
+    timeoutMs: zahlAusUmgebung('GEMINI_TIMEOUT_MS', DEFAULT_TIMEOUT_MS),
+    gesamtMs: zahlAusUmgebung('GEMINI_GESAMT_TIMEOUT_MS', DEFAULT_GESAMT_MS),
+    signal,
+    melde,
     ...(pausen && { pausen }),
     ...(client && { client }),
   };
 
+  if (quelle.art === 'share') {
+    melde('Loese den geteilten Instagram-Link auf.');
+    url = await holeShare(url, { signal });
+  }
+
   const ergebnis =
     plattform === 'lokal'
-      ? await frageLokal({ datei, anfrage, melde })
+      ? await frageLokal({ datei, anfrage })
       : plattform === 'instagram'
       ? await frageInstagram({ url, anfrage })
       : await frageVideo({ url, ...anfrage });
@@ -154,18 +168,27 @@ export async function analyseVideo(args = {}, { melde, client, pausen, holeTitel
  * mitten im Lauf scheitert.
  */
 async function frageInstagram({ url, anfrage }) {
+  const { signal, melde, client } = anfrage;
   let download = null;
-  let hochgeladen = null;
+  // Direkt nach dem Upload gemerkt, damit das Aufraeumen auch greift, wenn
+  // das Warten auf die Verarbeitung scheitert oder abgebrochen wird.
+  let dateiName = null;
 
   try {
-    download = await ladeInstagramVideo(url);
-    hochgeladen = await ladeHoch(download.pfad, download.mimeTyp, `instagram-${Date.now()}`, {
-      client: anfrage.client,
+    melde('Lade das Instagram-Video mit yt-dlp herunter.');
+    download = await ladeInstagramVideo(url, { signal });
+    melde('Lade das Video zur Gemini Files API hoch.');
+    const hochgeladen = await ladeHoch(download.pfad, download.mimeTyp, `instagram-${Date.now()}`, {
+      client,
+      signal,
+      nachUpload: (name) => {
+        dateiName = name;
+      },
     });
 
     return await frageVideo({ ...anfrage, url: hochgeladen.uri, mimeTyp: hochgeladen.mimeTyp });
   } finally {
-    if (hochgeladen?.name) await loescheDatei(hochgeladen.name, anfrage.client);
+    if (dateiName) await loescheDatei(dateiName, client);
     if (download?.verzeichnis) await entferneVerzeichnis(download.verzeichnis);
   }
 }
@@ -177,10 +200,14 @@ async function frageInstagram({ url, anfrage }) {
  * selben Video, etwa Kapitel fuer Kapitel, sollen keinen neuen Upload
  * ausloesen. Loeschen geht gezielt ueber manage_local_video, sonst verfaellt
  * die Kopie nach 48 Stunden.
+ *
+ * Ein Abbruch beendet nur das Warten: der Upload laeuft bewusst weiter, damit
+ * der naechste Aufruf ihn nutzen kann, statt neu hochzuladen.
  */
-async function frageLokal({ datei, anfrage, melde }) {
-  const bereit = await stelleBereit(datei, melde, { client: anfrage.client });
-  melde?.('Datei ist bereit, Analyse laeuft.');
+async function frageLokal({ datei, anfrage }) {
+  const { melde, signal, client } = anfrage;
+  const bereit = await mitAbbruch(stelleBereit(datei, melde, { client }), signal);
+  melde('Datei ist bereit, Analyse laeuft.');
   const antwort = await frageVideo({ ...anfrage, url: bereit.uri, mimeTyp: bereit.mimeTyp });
   return { ...antwort, bereitstellung: bereit };
 }
@@ -312,11 +339,26 @@ export function waehleModus({ mode, detail, start, end }) {
   return { modus, begruendung, processing, resolution, offsetsAktiv: true, hinweise };
 }
 
-function timeoutAusUmgebung() {
-  const roh = process.env.GEMINI_TIMEOUT_MS?.trim();
-  if (!roh) return DEFAULT_TIMEOUT_MS;
-  const wert = Number(roh);
-  return Number.isFinite(wert) && wert > 0 ? wert : DEFAULT_TIMEOUT_MS;
+function zahlAusUmgebung(name, standard) {
+  const wert = Number(process.env[name]?.trim());
+  return Number.isFinite(wert) && wert > 0 ? wert : standard;
+}
+
+/** Laesst ein Versprechen weiterlaufen, gibt den Aufruf bei Abbruch aber sofort frei. */
+function mitAbbruch(versprechen, signal) {
+  if (!signal) return versprechen;
+  const meldung = () =>
+    new FehlerGemini(
+      'Die Analyse wurde abgebrochen. Der Upload laeuft im Hintergrund weiter, der naechste Aufruf ' +
+        'mit derselben Datei nutzt ihn.',
+      'abgebrochen',
+    );
+  if (signal.aborted) return Promise.reject(meldung());
+  return new Promise((weiter, scheitern) => {
+    const ab = () => scheitern(meldung());
+    signal.addEventListener('abort', ab, { once: true });
+    versprechen.then(weiter, scheitern).finally(() => signal.removeEventListener('abort', ab));
+  });
 }
 
 /** Formatiert das Ergebnis als Text fuer die MCP-Antwort. */

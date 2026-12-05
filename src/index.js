@@ -18,7 +18,9 @@ import { z } from 'zod';
 
 import { analyseVideo, formatiere, MODI, DETAILSTUFEN } from './analyze.js';
 import { QUALITAETEN } from './gemini.js';
-import { istLokalerPfad, pruefeLokaleDatei, stelleBereit, loescheLokal, zustandLokal } from './lokal.js';
+import { pruefeLokaleDatei, stelleBereit, loescheLokal, zustandLokal } from './lokal.js';
+import { loescheAlteKopien } from './files.js';
+import { raeumeTempAuf } from './ytdlp.js';
 
 const HIER = dirname(fileURLToPath(import.meta.url));
 const WURZEL = join(HIER, '..');
@@ -39,7 +41,8 @@ const server = new McpServer(
       'C:\\Videos\\vortrag.mp4). Sie werden einmal hochgeladen und bleiben 48 Stunden fuer ' +
       'Folgefragen liegen. Ablauf fuer lange Videos: erst manage_local_video mit action "upload", ' +
       'dann analyze_video ohne start/end fuer die Uebersicht mit Kapiteln, dann Kapitel fuer Kapitel ' +
-      'mit start und end, zum Schluss manage_local_video mit action "delete".',
+      'mit start und end, zum Schluss manage_local_video mit action "delete". Der Server bearbeitet ' +
+      'hoechstens zwei Gemini-Anfragen gleichzeitig, weitere warten und melden das als Fortschritt.',
   },
 );
 
@@ -84,7 +87,7 @@ server.registerTool(
       start: z
         .union([z.string(), z.number()])
         .optional()
-        .describe('Beginn des Ausschnitts: "12:30", "1:02:30", "750s" oder Millisekunden als Zahl.'),
+        .describe('Beginn des Ausschnitts: "12:30", "1:02:30", "1m30s", "750s" oder Sekunden als Zahl (750).'),
       end: z
         .union([z.string(), z.number()])
         .optional()
@@ -109,10 +112,9 @@ server.registerTool(
     annotations: { readOnlyHint: true, openWorldHint: true },
   },
   async (args, extra) => {
-    // Nur der lokale Weg meldet Fortschritt, YouTube und Instagram bleiben wie gehabt.
-    const herz = herzschlag(istLokalerPfad(args.url ?? '') ? extra : null);
+    const herz = herzschlag(extra);
     try {
-      const ergebnis = await analyseVideo(args, { melde: herz.melde });
+      const ergebnis = await analyseVideo(args, { melde: herz.melde, signal: extra?.signal });
       return { content: [{ type: 'text', text: formatiere(ergebnis) }] };
     } catch (fehler) {
       return {
@@ -244,6 +246,19 @@ function fehlertext(fehler) {
   return `Analyse fehlgeschlagen (unerwarteter Fehler): ${kurz}`;
 }
 
+/**
+ * Reste eines abgestuerzten Laufs entfernen: temporaere Download-Ordner und
+ * Instagram-Kopien bei Google, jeweils aelter als eine Stunde. Laeuft nach dem
+ * Start im Hintergrund und wirft nie.
+ */
+async function raeumeBeimStartAuf() {
+  const [ordner, kopien] = await Promise.all([raeumeTempAuf(), loescheAlteKopien()]);
+  if (ordner || kopien) {
+    process.stderr.write(`gemini-video-mcp: aufgeraeumt, ${ordner} Temp-Ordner, ${kopien} alte Instagram-Kopien\n`);
+  }
+}
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
 process.stderr.write(`gemini-video-mcp ${paket.version} bereit (stdio)\n`);
+void raeumeBeimStartAuf();

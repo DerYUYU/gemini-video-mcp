@@ -1,7 +1,7 @@
 /**
  * Download von Instagram-Videos ueber yt-dlp.
  *
- * Gemini kann sich Instagram-Videos nicht selbst holen -- anders als YouTube,
+ * Gemini kann sich Instagram-Videos nicht selbst holen, anders als YouTube,
  * wo die URI direkt uebergeben wird. Deshalb der Umweg ueber eine lokale
  * Datei.
  *
@@ -11,7 +11,7 @@
  *
  * Wichtig fuer das Verstaendnis des Ablaufs: yt-dlp liefert fuer Instagram
  * regelmaessig "NA" statt Dauer, Aufloesung und Dateigroesse. Deshalb wird
- * hier nichts anhand der Metadaten entschieden -- massgeblich ist allein, was
+ * hier nichts anhand der Metadaten entschieden, massgeblich ist allein, was
  * nach dem Download tatsaechlich auf der Platte liegt.
  */
 
@@ -26,16 +26,11 @@ export const MAX_MB = 250;
 /** Zeitrahmen fuer den Download. Instagram liefert sonst haengende Prozesse. */
 export const DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 
-/** Endungen, die eindeutig kein Video sind -- so sehen Bild-Beitraege aus. */
-const BILD_ENDUNGEN = new Set(['jpg', 'jpeg', 'png', 'webp', 'heic', 'gif', 'avif']);
+/** Praefix der temporaeren Verzeichnisse, auch fuer das Aufraeumen beim Start. */
+export const TEMP_PRAEFIX = 'gemini-video-';
 
-const VIDEO_MIME = {
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  mov: 'video/mov',
-  mkv: 'video/x-matroska',
-  m4v: 'video/mp4',
-};
+/** Ab diesem Alter gilt eine yt-dlp-Version als veraltet. Instagram bricht sie oft. */
+const VERSION_ALT_TAGE = 60;
 
 /** Liefert den yt-dlp-Aufruf: YTDLP_PATH, sonst der Name aus dem PATH. */
 export function ytdlpPfad() {
@@ -45,27 +40,20 @@ export function ytdlpPfad() {
 /**
  * Laedt das Video eines Instagram-Beitrags in ein temporaeres Verzeichnis.
  *
+ * Nur mp4: Gemini nimmt mkv nicht an, und mp4 ist bei Reels das Format, das
+ * Instagram fertig mit Ton anbietet.
+ *
  * @param {string} url
  * @param {object} [opt]
  * @param {number} [opt.maxMb]
+ * @param {AbortSignal} [opt.signal]  Beendet yt-dlp samt Unterprozessen.
  * @returns {Promise<{pfad: string, verzeichnis: string, groesseMb: number, mimeTyp: string}>}
  */
-export async function ladeInstagramVideo(url, opt = {}) {
-  const maxMb = opt.maxMb ?? maxMbAusUmgebung();
-  const verzeichnis = await mkdtemp(join(tmpdir(), 'gemini-video-'));
+export async function ladeInstagramVideo(url, { maxMb = maxMbAusUmgebung(), signal } = {}) {
+  const verzeichnis = await mkdtemp(join(tmpdir(), TEMP_PRAEFIX));
 
   try {
-    const pfad = await fuehreDownloadAus(url, verzeichnis, maxMb);
-    const endung = pfad.split('.').pop()?.toLowerCase() ?? '';
-
-    if (BILD_ENDUNGEN.has(endung)) {
-      throw new FehlerDownload(
-        `Der Beitrag unter ${url} enthaelt kein Video, sondern nur Bildmaterial ` +
-          `(heruntergeladen wurde eine ${endung.toUpperCase()}-Datei). Dieser Server analysiert ` +
-          'ausschliesslich Videos -- Reels und Video-Beitraege.',
-        'kein_video',
-      );
-    }
+    const pfad = await fuehreDownloadAus(url, verzeichnis, maxMb, signal);
 
     const { size } = await stat(pfad);
     if (size === 0) {
@@ -85,7 +73,7 @@ export async function ladeInstagramVideo(url, opt = {}) {
       );
     }
 
-    return { pfad, verzeichnis, groesseMb, mimeTyp: VIDEO_MIME[endung] ?? 'video/mp4' };
+    return { pfad, verzeichnis, groesseMb, mimeTyp: 'video/mp4' };
   } catch (fehler) {
     await entferneVerzeichnis(verzeichnis);
     throw fehler;
@@ -103,23 +91,45 @@ export async function entferneVerzeichnis(verzeichnis) {
 }
 
 /**
+ * Entfernt beim Start temporaere Verzeichnisse, die ein abgestuerzter Lauf
+ * hinterlassen hat. Nur aeltere als `alterMs`, damit ein parallel laufender
+ * Server seine laufenden Downloads behaelt. Wirft nie.
+ *
+ * @returns {Promise<number>} Anzahl entfernter Verzeichnisse.
+ */
+export async function raeumeTempAuf({ alterMs = 60 * 60 * 1000, basis = tmpdir() } = {}) {
+  let entfernt = 0;
+  try {
+    for (const eintrag of await readdir(basis, { withFileTypes: true })) {
+      if (!eintrag.isDirectory() || !eintrag.name.startsWith(TEMP_PRAEFIX)) continue;
+      const pfad = join(basis, eintrag.name);
+      const { mtimeMs } = await stat(pfad).catch(() => ({ mtimeMs: Date.now() }));
+      if (Date.now() - mtimeMs < alterMs) continue;
+      await entferneVerzeichnis(pfad);
+      entfernt += 1;
+    }
+  } catch {
+    // Temp-Ordner nicht lesbar: nichts zu tun.
+  }
+  return entfernt;
+}
+
+/**
  * Fuehrt den Download aus.
  *
- * `-f best[ext=mp4]/best` waehlt bewusst ein bereits fertiges Format statt
- * getrennter Video- und Audiospuren: damit wird ffmpeg zum Zusammenfuegen
- * nicht gebraucht, was bei Reels ohnehin dem einzigen angebotenen Format
- * entspricht. Fehlt ffmpeg doch einmal, wird das sauber gemeldet.
+ * `-f best[ext=mp4]` waehlt ein fertiges mp4 mit Ton statt getrennter Spuren,
+ * damit braucht es kein ffmpeg. Der feste Dateiname `video.mp4` kommt ohne
+ * `%`-Platzhalter aus, die cmd.exe sonst als Variablen lesen koennte.
  *
  * `--max-filesize` bricht bereits den Download ab, statt erst hinterher eine
  * zu grosse Datei zu verwerfen. `--no-playlist` haelt den Aufruf strikt beim
- * einzelnen Beitrag -- die Profil-Auflistung von yt-dlp gilt fuer Instagram
- * als defekt und wird hier nirgends gebraucht.
+ * einzelnen Beitrag.
  */
-async function fuehreDownloadAus(url, verzeichnis, maxMb) {
-  const ziel = join(verzeichnis, 'video.%(ext)s');
+async function fuehreDownloadAus(url, verzeichnis, maxMb, signal) {
+  const ziel = join(verzeichnis, 'video.mp4');
   const { code, stderr } = await rufeYtdlp(
     [
-      '-f', 'best[ext=mp4]/best',
+      '-f', 'best[ext=mp4]',
       '--no-playlist',
       '--no-warnings',
       '--no-part',
@@ -128,17 +138,15 @@ async function fuehreDownloadAus(url, verzeichnis, maxMb) {
       '-o', ziel,
       url,
     ],
-    downloadTimeoutAusUmgebung(),
+    { timeoutMs: downloadTimeoutAusUmgebung(), signal },
   );
 
-  if (code !== 0) throw uebersetzeYtdlpFehler(stderr, url);
+  if (code !== 0) throw await mitVersionshinweis(uebersetzeYtdlpFehler(stderr, url));
 
   const dateien = await readdir(verzeichnis);
-  const video = dateien.find((d) => d.startsWith('video.'));
-
-  if (!video) {
+  if (!dateien.includes('video.mp4')) {
     // Greift auch, wenn --max-filesize den Download verhindert hat.
-    if (String(stderr).toLowerCase().includes('larger than')) {
+    if (/larger than|max-filesize/i.test(String(stderr))) {
       throw new FehlerDownload(
         `Das Video unter ${url} ueberschreitet die Grenze von ${maxMb} MB und wurde nicht geladen. ` +
           'Sie laesst sich ueber MAX_VIDEO_MB anheben.',
@@ -146,59 +154,71 @@ async function fuehreDownloadAus(url, verzeichnis, maxMb) {
       );
     }
     throw new FehlerDownload(
-      `yt-dlp meldete Erfolg, hat zu ${url} aber keine Datei abgelegt. Moeglicherweise enthaelt ` +
+      `yt-dlp meldete Erfolg, hat zu ${url} aber kein mp4-Video abgelegt. Moeglicherweise enthaelt ` +
         'der Beitrag kein Video.',
       'kein_video',
     );
   }
 
-  return join(verzeichnis, video);
+  return ziel;
 }
 
 /**
- * Startet yt-dlp und sammelt die Ausgabe ein.
+ * Startet yt-dlp und sammelt die Ausgabe ein. Bei Zeitueberschreitung oder
+ * Abbruch wird der ganze Prozessbaum beendet.
  *
- * Unter Windows wird yt-dlp haeufig als .cmd-Shim installiert (scoop, npm).
- * Node startet eine Batchdatei seit Version 20 nicht mehr direkt, sondern
- * quittiert sie mit EINVAL. Der Umweg ueber cmd.exe loest das, und zwar
- * bewusst ohne `shell: true`: so escaped Node die Argumente weiterhin selbst,
- * statt die URL ungeprueft in eine Kommandozeile zu setzen.
+ * @param {string[]} argumente
+ * @param {{timeoutMs?: number, signal?: AbortSignal}} [opt]
+ * @returns {Promise<{code: number, stdout: string, stderr: string}>}
  */
-function rufeYtdlp(argumente, timeoutMs) {
+export function rufeYtdlp(argumente, { timeoutMs = DOWNLOAD_TIMEOUT_MS, signal } = {}) {
   return new Promise((aufloesen, ablehnen) => {
+    if (signal?.aborted) {
+      ablehnen(abgebrochen());
+      return;
+    }
     const befehl = ytdlpPfad();
-    const batch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(befehl);
 
     let prozess;
     try {
-      prozess = batch
-        ? spawn('cmd.exe', ['/c', befehl, ...argumente], { windowsHide: true })
-        : spawn(befehl, argumente, { windowsHide: true });
+      prozess = starte(befehl, argumente);
     } catch (fehler) {
-      ablehnen(startFehler(fehler, befehl));
+      ablehnen(fehler instanceof FehlerDownload ? fehler : startFehler(fehler, befehl));
       return;
     }
 
     let stdout = '';
     let stderr = '';
-    let abgebrochen = false;
+    let grund = null;
 
-    const uhr = setTimeout(() => {
-      abgebrochen = true;
-      prozess.kill('SIGKILL');
-    }, timeoutMs);
+    const beende = (warum) => {
+      if (grund) return;
+      grund = warum;
+      beendeBaum(prozess);
+    };
+    const uhr = setTimeout(() => beende('timeout'), timeoutMs);
+    const ab = () => beende('abbruch');
+    signal?.addEventListener('abort', ab, { once: true });
+    const aufraeumen = () => {
+      clearTimeout(uhr);
+      signal?.removeEventListener('abort', ab);
+    };
 
     prozess.stdout.on('data', (d) => { stdout += d; });
     prozess.stderr.on('data', (d) => { stderr += d; });
 
     prozess.on('error', (fehler) => {
-      clearTimeout(uhr);
+      aufraeumen();
       ablehnen(startFehler(fehler, befehl));
     });
 
     prozess.on('close', (code) => {
-      clearTimeout(uhr);
-      if (abgebrochen) {
+      aufraeumen();
+      if (grund === 'abbruch') {
+        ablehnen(abgebrochen());
+        return;
+      }
+      if (grund === 'timeout') {
         ablehnen(
           new FehlerDownload(
             `Der Download ueber yt-dlp hat laenger als ${Math.round(timeoutMs / 1000)} Sekunden ` +
@@ -212,6 +232,50 @@ function rufeYtdlp(argumente, timeoutMs) {
       aufloesen({ code, stdout, stderr });
     });
   });
+}
+
+/**
+ * Unter Windows wird yt-dlp haeufig als .cmd-Shim installiert (scoop, npm).
+ * Node startet eine Batchdatei nicht direkt, sondern quittiert sie mit
+ * EINVAL. Deshalb laeuft sie ueber cmd.exe, so wie Node es bei `shell: true`
+ * selbst macht: `/d` ohne AutoRun, `/s /c` mit der ganzen Zeile in einer
+ * Gesamtklammer, jedes Argument einzeln in Anfuehrungszeichen.
+ */
+function starte(befehl, argumente) {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(befehl)) {
+    const zeile = [befehl, ...argumente].map(cmdArgument).join(' ');
+    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${zeile}"`], {
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawn(befehl, argumente, { windowsHide: true });
+}
+
+/**
+ * Ein Argument fuer cmd.exe. In Anfuehrungszeichen sind & | < > harmlos,
+ * nicht aber Anfuehrungszeichen selbst, % (Variablen) und Zeilenumbrueche.
+ * Die URL ist an dieser Stelle schon auf Beitragsart und Kennung geprueft.
+ */
+function cmdArgument(wert) {
+  if (/["%\r\n]/.test(wert)) {
+    throw new FehlerDownload(
+      `Ein Argument fuer yt-dlp enthaelt Zeichen, die sich ueber cmd.exe nicht sicher uebergeben lassen: ${wert}`,
+      'ytdlp_start',
+    );
+  }
+  return `"${wert}"`;
+}
+
+/** Beendet einen Prozess samt Unterprozessen. Unter Windows reicht kill() dafuer nicht. */
+function beendeBaum(prozess) {
+  if (process.platform === 'win32' && prozess.pid) {
+    spawn('taskkill', ['/PID', String(prozess.pid), '/T', '/F'], { windowsHide: true }).on('error', () => {
+      prozess.kill('SIGKILL');
+    });
+    return;
+  }
+  prozess.kill('SIGKILL');
 }
 
 /** yt-dlp liess sich gar nicht erst starten. */
@@ -232,44 +296,55 @@ function startFehler(fehler, befehl) {
   );
 }
 
+function abgebrochen() {
+  return new FehlerDownload('Der Download wurde abgebrochen, yt-dlp ist beendet.', 'abgebrochen');
+}
+
 /** Uebersetzt die stderr-Ausgabe von yt-dlp in Klartext. */
 export function uebersetzeYtdlpFehler(stderr, url) {
   const roh = String(stderr ?? '').trim();
-  const klein = roh.toLowerCase();
+
+  // Zuerst, weil der Text auch "login required" enthaelt: Instagram laesst
+  // ohne Anmeldung gerade nichts durch, das ist meist voruebergehend.
+  if (/rate-limit reached or login required/i.test(roh)) {
+    return new FehlerDownload(
+      `Instagram laesst ${url} gerade nicht ohne Anmeldung abrufen: entweder werden Abrufe gedrosselt ` +
+        'oder der Beitrag verlangt einen Login. Meist hilft es, spaeter erneut zu versuchen. ' +
+        'Anmeldedaten haelt dieser Server bewusst nicht vor.',
+      'gedrosselt_oder_login',
+    );
+  }
+
+  if (/registered users who follow/i.test(roh)) {
+    return new FehlerDownload(
+      `Der Beitrag unter ${url} gehoert zu einem privaten Konto und ist nur fuer dessen Follower ` +
+        'sichtbar. Solche Beitraege werden bewusst nicht unterstuetzt.',
+      'privat',
+    );
+  }
 
   if (
-    klein.includes('login required') ||
-    klein.includes('log in') ||
-    klein.includes('private') ||
-    klein.includes('requested content is not available') ||
-    klein.includes('restricted video')
+    /locked behind the login page|login required|\blog ?in\b|\bprivate\b|requested content is not available|restricted video/i.test(
+      roh,
+    )
   ) {
     return new FehlerDownload(
       `Der Beitrag unter ${url} ist nicht oeffentlich abrufbar. Private Accounts, Stories und alles, ` +
-        'was einen Login braucht, werden bewusst nicht unterstuetzt -- der Server haelt keinerlei ' +
+        'was einen Login braucht, werden bewusst nicht unterstuetzt, der Server haelt keinerlei ' +
         'Zugangsdaten vor.',
       'nicht_oeffentlich',
     );
   }
 
-  if (
-    klein.includes('not found') ||
-    klein.includes('404') ||
-    klein.includes('unavailable') ||
-    klein.includes('removed') ||
-    klein.includes('does not exist')
-  ) {
+  if (/unsupported url/i.test(roh)) {
     return new FehlerDownload(
-      `Der Beitrag unter ${url} existiert nicht oder wurde geloescht.`,
-      'nicht_gefunden',
+      `yt-dlp erkennt ${url} nicht als Instagram-Beitrag. Bitte den Link zum Reel oder ` +
+        'Video-Beitrag nehmen (Teilen, Link kopieren).',
+      'url_unbekannt',
     );
   }
 
-  if (
-    klein.includes('no video') ||
-    klein.includes('there is no video') ||
-    klein.includes('unsupported url')
-  ) {
+  if (/no video formats found|there is no video|\bno video\b/i.test(roh)) {
     return new FehlerDownload(
       `Unter ${url} findet yt-dlp kein Video. Reine Bild-Beitraege und Bild-Karussells lassen sich ` +
         'nicht analysieren.',
@@ -277,7 +352,15 @@ export function uebersetzeYtdlpFehler(stderr, url) {
     );
   }
 
-  if (klein.includes('larger than') || klein.includes('max-filesize')) {
+  if (/requested format is not available/i.test(roh)) {
+    return new FehlerDownload(
+      `Instagram bietet fuer ${url} kein fertiges mp4-Video an. Unterstuetzt wird nur mp4, wie bei ` +
+        'Reels und Video-Beitraegen ueblich; reine Bild-Beitraege haben gar kein Video.',
+      'kein_mp4',
+    );
+  }
+
+  if (/larger than|max-filesize/i.test(roh)) {
     return new FehlerDownload(
       `Das Video unter ${url} ueberschreitet die eingestellte Groessengrenze und wurde nicht ` +
         'geladen. Sie laesst sich ueber MAX_VIDEO_MB anheben.',
@@ -285,25 +368,23 @@ export function uebersetzeYtdlpFehler(stderr, url) {
     );
   }
 
-  if (klein.includes('ffmpeg') || klein.includes('ffprobe')) {
-    return new FehlerDownload(
-      'Fuer diesen Beitrag muesste yt-dlp getrennte Video- und Audiospuren zusammenfuegen, dafuer ' +
-        'fehlt ffmpeg. Bei Reels ist das normalerweise nicht noetig. Entweder ffmpeg installieren ' +
-        'oder einen anderen Beitrag waehlen.',
-      'ffmpeg_fehlt',
-    );
+  if (/\b404\b|not found|does not exist|\bremoved\b|\bunavailable\b/i.test(roh)) {
+    return new FehlerDownload(`Der Beitrag unter ${url} existiert nicht oder wurde geloescht.`, 'nicht_gefunden');
   }
 
-  if (
-    klein.includes('rate') ||
-    klein.includes('429') ||
-    klein.includes('too many requests') ||
-    klein.includes('temporarily blocked')
-  ) {
+  if (/\b429\b|too many requests|temporarily blocked|rate.?limit/i.test(roh)) {
     return new FehlerDownload(
       `Instagram drosselt die Abrufe gerade und hat den Download von ${url} abgelehnt. ` +
         'Spaeter erneut versuchen.',
       'gedrosselt',
+    );
+  }
+
+  if (/\bffmpeg\b|\bffprobe\b/i.test(roh)) {
+    return new FehlerDownload(
+      'Fuer diesen Beitrag muesste yt-dlp getrennte Video- und Audiospuren zusammenfuegen, dafuer ' +
+        'fehlt ffmpeg. Bei Reels ist das normalerweise nicht noetig.',
+      'ffmpeg_fehlt',
     );
   }
 
@@ -315,6 +396,37 @@ export function uebersetzeYtdlpFehler(stderr, url) {
       (roh ? kuerze(roh) : '(keine Ausgabe)'),
     'download_fehlgeschlagen',
   );
+}
+
+let versionCache = null;
+
+/**
+ * Version und Alter von yt-dlp, etwa {version: "2026.09.01", alterTage: 95}.
+ * Die Version ist ein Datum. null, wenn yt-dlp fehlt oder nicht antwortet.
+ */
+export function ytdlpVersion() {
+  versionCache ??= rufeYtdlp(['--version'], { timeoutMs: 15 * 1000 })
+    .then(({ code, stdout }) => {
+      const version = stdout.trim().split(/\s+/)[0];
+      const datum = version.match(/^(\d{4})\.(\d{1,2})\.(\d{1,2})/);
+      if (code !== 0 || !datum) return null;
+      const tag = Date.UTC(Number(datum[1]), Number(datum[2]) - 1, Number(datum[3]));
+      return { version, alterTage: Math.floor((Date.now() - tag) / 86400000) };
+    })
+    .catch(() => null);
+  return versionCache;
+}
+
+/** Haengt an einen Downloadfehler die yt-dlp-Version, wenn sie veraltet ist. */
+async function mitVersionshinweis(fehler) {
+  if (['zu_gross', 'abgebrochen', 'privat', 'nicht_oeffentlich'].includes(fehler.code)) return fehler;
+  const v = await ytdlpVersion();
+  if (v && v.alterTage > VERSION_ALT_TAGE) {
+    fehler.message +=
+      ` Die installierte yt-dlp-Version ${v.version} ist ${v.alterTage} Tage alt; Instagram-Abrufe ` +
+      'brechen mit alten Versionen oft, "yt-dlp -U" aktualisiert sie.';
+  }
+  return fehler;
 }
 
 function kuerze(text) {

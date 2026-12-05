@@ -66,10 +66,119 @@ const KURZE_NETZFEHLER = new Set([
 ]);
 
 /** Ein Modell in diesem Zustand wird im selben Aufruf nicht noch einmal gefragt. */
-const ENDGUELTIG = new Set(['tageslimit', 'grenze0', 'kontingent', 'minutenlimit', 'modell', 'zugriff', 'leer']);
+const ENDGUELTIG = new Set(['tageslimit', 'grenze0', 'kontingent', 'minutenlimit', 'modell', 'zugriff', 'leer', 'gesperrt']);
+
+/** Fehlerarten, bei denen das naechste Modell eine echte Chance hat. */
+const WEITER = new Set(['ueberlastet', 'tageslimit', 'grenze0', 'kontingent', 'minutenlimit', 'modell', 'zugriff']);
+
+/**
+ * Nach einer Zeitueberschreitung wird einmal dieses Modell gefragt, weil es
+ * gemessen am schnellsten antwortet (14-Minuten-Video: 36 s statt 150 s).
+ */
+export const SCHNELLSTES_MODELL = 'gemini-3.6-flash';
+
+/** Gesamtfrist je Aufruf ueber alle Modelle, Runden und Pausen. */
+export const DEFAULT_GESAMT_MS = 15 * 60 * 1000;
+
+/** Unter dieser Restzeit lohnt kein neuer Versuch mehr. */
+const MIN_VERSUCH_MS = 10 * 1000;
+
+/** Hoechstens so viele Gemini-Anfragen laufen gleichzeitig in diesem Prozess. */
+export const MAX_PARALLEL = 2;
+
+/** So lange wird ein ueberlastetes Modell in neuen Aufrufen zuerst uebersprungen. */
+export const SPERRE_UEBERLASTET_MS = 3 * 60 * 1000;
 
 let clientCache = null;
-let dispatcherCache;
+
+/**
+ * Begrenzt gleichzeitige Anfragen. Wer keinen Platz bekommt, wartet in der
+ * Reihenfolge des Eintreffens; ein Abbruch nimmt ihn aus der Schlange.
+ */
+class Begrenzer {
+  constructor(max) {
+    this.max = max;
+    this.aktiv = 0;
+    this.wartend = [];
+  }
+
+  get voll() {
+    return this.aktiv >= this.max;
+  }
+
+  belege(signal) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.aktiv < this.max) {
+      this.aktiv += 1;
+      return Promise.resolve();
+    }
+    return new Promise((weiter, abbrechen) => {
+      const eintrag = {
+        weiter: () => {
+          signal?.removeEventListener('abort', ab);
+          weiter();
+        },
+      };
+      const ab = () => {
+        this.wartend.splice(this.wartend.indexOf(eintrag), 1);
+        abbrechen(signal.reason);
+      };
+      signal?.addEventListener('abort', ab, { once: true });
+      this.wartend.push(eintrag);
+    });
+  }
+
+  gib() {
+    const naechster = this.wartend.shift();
+    if (naechster) naechster.weiter();
+    else this.aktiv -= 1;
+  }
+}
+
+const begrenzer = new Begrenzer(MAX_PARALLEL);
+
+/**
+ * Prozessweite Sperrliste: ein Modell, das gerade nicht kann, wird in neuen
+ * Aufrufen uebersprungen, statt es jedes Mal erst zu fragen. Ueberlastung
+ * fuer wenige Minuten, Tageslimit bis zur Ruecksetzung, Grenze 0 und ein
+ * abgeschaltetes Modell bis zum Neustart des Servers.
+ */
+const sperren = new Map();
+
+function sperre(modell, art) {
+  const bis =
+    art === 'ueberlastet'
+      ? Date.now() + SPERRE_UEBERLASTET_MS
+      : art === 'tageslimit'
+      ? naechsteRuecksetzung().getTime()
+      : art === 'grenze0' || art === 'modell'
+      ? Infinity
+      : null;
+  if (bis) sperren.set(modell, { art, bis });
+}
+
+function sperreVon(modell) {
+  const s = sperren.get(modell);
+  if (!s) return null;
+  if (s.bis <= Date.now()) {
+    sperren.delete(modell);
+    return null;
+  }
+  return s;
+}
+
+/** Aktuell gesperrte Modelle, fuer die Diagnose. */
+export function gesperrteModelle() {
+  return [...sperren.keys()]
+    .map((m) => [m, sperreVon(m)])
+    .filter(([, s]) => s)
+    .map(([modell, s]) => ({ modell, art: s.art, bis: Number.isFinite(s.bis) ? new Date(s.bis) : null }));
+}
+
+/** Nur fuer Tests. */
+export function hebeSperrenAuf() {
+  sperren.clear();
+}
 
 /** Liefert den Gemini-Client. Wirft eine klare Meldung, wenn der Key fehlt. */
 export function holeClient() {
@@ -101,7 +210,10 @@ export function holeClient() {
  * @param {'schnell'|'gruendlich'} [p.qualitaet]
  * @param {string} [p.modell]   Erzwingt das erste Modell (nur fuer Tests und Messungen).
  * @param {'youtube'|'instagram'|'lokal'} [p.quelle]  Fuer passende Fehlermeldungen.
- * @param {number} [p.timeoutMs]
+ * @param {number} [p.timeoutMs]  Hoechstdauer eines Versuchs.
+ * @param {number} [p.gesamtMs]   Hoechstdauer des ganzen Aufrufs.
+ * @param {AbortSignal} [p.signal]  Abbruch durch den MCP-Client.
+ * @param {(text: string) => void} [p.melde]  Kettenereignisse fuer den Fortschritt.
  * @param {object} [p.pausen]   Nur fuer Tests kuerzer als PAUSEN_MS.
  * @param {object} [p.client]   Gemini-Client, sonst holeClient().
  */
@@ -116,6 +228,9 @@ export async function frageVideo({
   modell,
   quelle = 'youtube',
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  gesamtMs = DEFAULT_GESAMT_MS,
+  signal,
+  melde = () => {},
   pausen = PAUSEN_MS,
   client = holeClient(),
 }) {
@@ -130,10 +245,27 @@ export async function frageVideo({
   const anfrage = { input: [video, { type: 'text', text: prompt }], store: false };
   if (systemAnweisung) anfrage.system_instruction = systemAnweisung;
 
-  const kontext = { url, quelle, client, keyGueltig: undefined };
-  /** Letzter Ausgang je Modell, in Kettenreihenfolge. */
+  const ereignis = (text) => {
+    log(text);
+    melde(text);
+  };
+  const kontext = {
+    url,
+    quelle,
+    client,
+    keyGueltig: undefined,
+    signal,
+    ereignis,
+    timeoutMs,
+    pausen,
+    frist: Date.now() + gesamtMs,
+  };
+
+  /** Letzter Ausgang je Modell, in der Reihenfolge des Scheiterns. */
   const zustand = new Map();
+  vermerkeSperren(kette, zustand);
   let leerGesehen = false;
+  let nachTimeout = false;
 
   for (let runde = 1; ; runde += 1) {
     const gescheitert = new Set();
@@ -146,101 +278,190 @@ export async function frageVideo({
         continue;
       }
 
-      const versuch = await versucheModell(client, modellName, anfrage, timeoutMs, pausen, kontext);
+      const versuch = await versucheModell(modellName, anfrage, kontext);
 
       if (versuch.antwort) {
-        const { antwort, sekunden } = versuch;
-        merkeAlias(modellName, antwort.model);
-        const text = leseAntworttext(antwort);
-        if (!text) {
-          // Eine leere Antwort ist oft ein Ausrutscher des Modells: einmal
-          // das naechste fragen, beim zweiten Mal aufgeben.
-          if (leerGesehen) throw leereAntwort(antwort);
-          leerGesehen = true;
-          zustand.set(modellName, { art: 'leer', status: antwort.status, fehler: antwort.errors });
-          gescheitert.add(modellName).add(aliasZiel(modellName));
-          continue;
-        }
-        return ergebnis({ antwort, text, modellName, sekunden, kette, zustand, runde });
+        const fertig = auswerten(versuch, modellName, zustand, runde, leerGesehen);
+        if (fertig) return fertig;
+        leerGesehen = true;
+        gescheitert.add(modellName).add(aliasZiel(modellName));
+        continue;
       }
 
       const k = versuch.klasse;
-      if (!k.weiter) throw uebersetzeFehler(k.fehler, { ...kontext, sekunden: k.sekunden });
+      if (k.art === 'timeout' && !nachTimeout) {
+        // Ein Versuch lief in die Frist: einmal das schnellste Modell, solange
+        // die Gesamtfrist dafuer noch reicht.
+        nachTimeout = true;
+        zustand.set(modellName, k);
+        const schnell = SCHNELLSTES_MODELL;
+        if (schnell !== modellName && !ENDGUELTIG.has(zustand.get(schnell)?.art) && restMs(kontext) > MIN_VERSUCH_MS) {
+          ereignis(`${modellName} hat nach ${k.sekunden} s nicht geantwortet, versuche ${schnell}.`);
+          const zweiter = await versucheModell(schnell, anfrage, kontext);
+          if (zweiter.antwort) {
+            const fertig = auswerten(zweiter, schnell, zustand, runde, true);
+            if (fertig) return fertig;
+          } else if (zweiter.klasse.art !== 'timeout') {
+            zustand.set(schnell, zweiter.klasse);
+          }
+        }
+      }
+      if (!k.weiter) {
+        throw uebersetzeFehler(k.fehler, { ...kontext, sekunden: k.sekunden, art: k.art, gesamtfrist: k.gesamtfrist });
+      }
       zustand.set(modellName, k);
+      sperre(modellName, k.art);
       gescheitert.add(modellName).add(aliasZiel(modellName));
+      ereignis(`${modellName}: ${beschreibe(k).text}.`);
     }
 
     const ueberlastet = offen.filter((m) => zustand.get(m)?.art === 'ueberlastet');
+    const pause = pausen.runden[runde - 1];
     if (!ueberlastet.length || runde > pausen.runden.length) {
       throw ketteErschoepft(zustand, runde, kontext);
     }
+    if (restMs(kontext) < pause + MIN_VERSUCH_MS) {
+      throw ketteErschoepft(zustand, runde, kontext, 'Die Gesamtfrist reicht fuer keine weitere Runde.');
+    }
 
-    const pause = pausen.runden[runde - 1];
-    log(
+    ereignis(
       `Runde ${runde} ohne Antwort, ueberlastet: ${ueberlastet.join(', ')}. ` +
         `Naechste Runde in ${Math.round(pause / 1000)} s.`,
     );
-    await warte(pause);
+    try {
+      await warte(pause, undefined, { signal });
+    } catch {
+      throw abgebrochen();
+    }
+  }
+
+  /**
+   * Prueft eine Antwort. Liefert das Ergebnis, oder null bei der ersten leeren
+   * Antwort (dann kommt das naechste Modell dran); die zweite wirft.
+   */
+  function auswerten({ antwort, sekunden }, modellName, zustandJetzt, runde, leerSchon) {
+    merkeAlias(modellName, antwort.model);
+    sperren.delete(modellName);
+    const text = leseAntworttext(antwort);
+    if (!text) {
+      if (leerSchon) throw leereAntwort(antwort);
+      zustandJetzt.set(modellName, { art: 'leer', status: antwort.status, fehler: antwort.errors });
+      ereignis(`${modellName} hat eine leere Antwort geliefert, versuche das naechste Modell.`);
+      return null;
+    }
+    return ergebnis({ antwort, text, modellName, sekunden, zustand: zustandJetzt, runde });
+  }
+}
+
+/**
+ * Traegt prozessweit gesperrte Modelle als uebersprungen ein. Sind alle
+ * gesperrt, bekommen die nur ueberlasteten trotzdem eine Chance: besser ein
+ * Versuch als gar keiner.
+ */
+function vermerkeSperren(kette, zustand) {
+  const aktiv = kette.map((m) => [m, sperreVon(m)]).filter(([, s]) => s);
+  const alle = aktiv.length === kette.length;
+  for (const [m, s] of aktiv) {
+    if (alle && s.art === 'ueberlastet') continue;
+    zustand.set(m, { art: 'gesperrt', grund: s.art, bis: s.bis });
   }
 }
 
 /**
  * Fragt ein Modell. Wiederholt selbst nur in drei Faellen: kurzer
  * Netzabbruch (einmal), Minutenlimit (einmal nach der von Google genannten
- * Wartezeit) und 401/403 bei nachweislich gueltigem Key (einmal). Wirft nie,
- * sondern liefert Antwort oder Fehlerklasse samt Laufzeit.
+ * Wartezeit) und 401/403 bei nachweislich gueltigem Key (einmal). Wirft nur
+ * bei Abbruch, sonst liefert es Antwort oder Fehlerklasse samt Laufzeit.
  */
-async function versucheModell(client, modellName, anfrage, timeoutMs, pausen, kontext) {
+async function versucheModell(modellName, anfrage, kontext) {
+  const { client, signal, pausen, ereignis } = kontext;
   const schon = new Set();
   for (;;) {
+    const rest = restMs(kontext);
+    if (rest < MIN_VERSUCH_MS) {
+      return { klasse: { art: 'timeout', weiter: false, sekunden: 0, gesamtfrist: true } };
+    }
+    const frist = AbortSignal.timeout(Math.min(kontext.timeoutMs, rest));
+    const versuchSignal = signal ? AbortSignal.any([signal, frist]) : frist;
+
     const beginn = Date.now();
     try {
-      const antwort = await client.interactions.create(
+      if (begrenzer.voll) ereignis(`Wartet auf einen freien Platz, ${MAX_PARALLEL} Gemini-Anfragen laufen schon.`);
+      await begrenzer.belege(versuchSignal);
+    } catch {
+      if (signal?.aborted) throw abgebrochen();
+      return { klasse: { art: 'timeout', weiter: false, sekunden: sekundenSeit(beginn) } };
+    }
+
+    let antwort;
+    let fehler;
+    try {
+      ereignis(`Frage ${modellName}.`);
+      antwort = await client.interactions.create(
         { model: modellName, ...anfrage },
         {
-          timeout_ms: timeoutMs,
+          // Ein eigenes Signal schaltet timeout_ms im SDK ab, die Frist
+          // steckt deshalb im Signal selbst.
+          signal: versuchSignal,
           // Die SDK-eigenen Wiederholungen muessen aus: sie fragen dasselbe
           // Modell mehrfach, bevor die Kette ueberhaupt weiterschaltet.
           retries: { strategy: 'none' },
-          ...dispatcherOption(),
         },
       );
-      return { antwort, sekunden: sekundenSeit(beginn) };
-    } catch (fehler) {
-      const sekunden = sekundenSeit(beginn);
-      const k = { ...klassifiziere(fehler), fehler, sekunden };
-
-      if (k.art === 'netz' && !schon.has('netz')) {
-        schon.add('netz');
-        log(`${modellName}: Verbindung nach ${sekunden} s abgebrochen (${ursachenCode(fehler)}), neuer Versuch.`);
-        await warte(pausen.netz);
-        continue;
-      }
-      if (k.art === 'minutenlimit' && !schon.has('minute')) {
-        schon.add('minute');
-        const ms = Math.min(k.warteMs ?? pausen.minuteMax, pausen.minuteMax);
-        log(`${modellName}: Minutenlimit erreicht, neuer Versuch in ${Math.round(ms / 1000)} s.`);
-        await warte(ms);
-        continue;
-      }
-      if (k.art === 'zugriff') {
-        if (kontext.keyGueltig === undefined) kontext.keyGueltig = await pruefeKey(kontext.client);
-        if (kontext.keyGueltig !== true) return { klasse: { ...k, weiter: false } };
-        if (!schon.has('zugriff')) {
-          schon.add('zugriff');
-          await warte(pausen.zugriff);
-          continue;
-        }
-      }
-      return { klasse: { ...k, weiter: WEITER.has(k.art) } };
+    } catch (f) {
+      fehler = f;
+    } finally {
+      // Vor jeder Wartezeit freigeben, damit andere Aufrufe nicht blockieren.
+      begrenzer.gib();
     }
+    if (antwort) return { antwort, sekunden: sekundenSeit(beginn) };
+
+    if (signal?.aborted) throw abgebrochen();
+    const sekunden = sekundenSeit(beginn);
+    const k = frist.aborted
+      ? { art: 'timeout', status: null, fehler, sekunden }
+      : { ...klassifiziere(fehler), fehler, sekunden };
+
+    if (k.art === 'netz') {
+      const text = `${modellName}: Verbindung nach ${sekunden} s abgebrochen (${ursachenCode(fehler)}), neuer Versuch.`;
+      if (await wiederholeNach('netz', pausen.netz, text)) continue;
+    }
+    if (k.art === 'minutenlimit') {
+      const ms = Math.min(k.warteMs ?? pausen.minuteMax, pausen.minuteMax);
+      const text = `${modellName}: Minutenlimit erreicht, neuer Versuch in ${Math.round(ms / 1000)} s.`;
+      if (await wiederholeNach('minute', ms, text)) continue;
+    }
+    if (k.art === 'zugriff') {
+      if (kontext.keyGueltig === undefined) kontext.keyGueltig = await pruefeKey(client);
+      if (kontext.keyGueltig !== true) return { klasse: { ...k, weiter: false } };
+      if (await wiederholeNach('zugriff', pausen.zugriff)) continue;
+    }
+    return { klasse: { ...k, weiter: WEITER.has(k.art) } };
+  }
+
+  /** Wartet einmal je Art und meldet true, wenn ein neuer Versuch lohnt. */
+  async function wiederholeNach(art, ms, text) {
+    if (schon.has(art) || restMs(kontext) < ms + MIN_VERSUCH_MS) return false;
+    schon.add(art);
+    if (text) ereignis(text);
+    try {
+      await warte(ms, undefined, { signal });
+    } catch {
+      throw abgebrochen();
+    }
+    return true;
   }
 }
 
-/** Fehlerarten, bei denen das naechste Modell eine echte Chance hat. */
-const WEITER = new Set(['ueberlastet', 'tageslimit', 'grenze0', 'kontingent', 'minutenlimit', 'modell', 'zugriff']);
+function restMs(kontext) {
+  return kontext.frist - Date.now();
+}
 
-function ergebnis({ antwort, text, modellName, sekunden, kette, zustand, runde }) {
+function abgebrochen() {
+  return new FehlerGemini('Die Analyse wurde abgebrochen, bevor Gemini geantwortet hat.', 'abgebrochen');
+}
+
+function ergebnis({ antwort, text, modellName, sekunden, zustand, runde }) {
   const usage = antwort.usage ?? {};
   const schritte = Array.isArray(antwort.steps) ? antwort.steps : [];
   return {
@@ -255,11 +476,10 @@ function ergebnis({ antwort, text, modellName, sekunden, kette, zustand, runde }
     verarbeitungsschritte: schritte.filter(
       (s) => s?.type === 'processing_call' || s?.type === 'processing_result',
     ).length,
-    // Alles vor dem antwortenden Modell, was in diesem Aufruf nicht geklappt hat.
-    uebersprungen: kette
-      .slice(0, kette.indexOf(modellName))
-      .filter((m) => zustand.has(m))
-      .map((m) => ({ modell: m, ...beschreibe(zustand.get(m)) })),
+    // Alles, was in diesem Aufruf vor der Antwort nicht geklappt hat.
+    uebersprungen: [...zustand]
+      .filter(([m]) => m !== modellName)
+      .map(([m, k]) => ({ modell: m, ...beschreibe(k) })),
     runden: runde,
   };
 }
@@ -432,12 +652,20 @@ function beschreibe(k) {
       return { art: k.art, text: `leere Antwort (Status "${k.status ?? 'unbekannt'}")` };
     case 'alias':
       return { art: k.art, text: `uebersprungen, anderer Name fuer ${k.ziel}` };
+    case 'timeout':
+      return { art: k.art, text: `keine Antwort nach ${k.sekunden ?? '?'} s` };
+    case 'gesperrt': {
+      const bis = Number.isFinite(k.bis)
+        ? `bis ${new Date(k.bis).toLocaleTimeString('de-DE', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit' })} Uhr`
+        : 'bis zum Neustart des Servers';
+      return { art: k.art, text: `${beschreibe({ art: k.grund }).text}, in diesem Server gesperrt ${bis}` };
+    }
     default:
       return { art: k?.art ?? 'unbekannt', text: http ?? 'unbekannt' };
   }
 }
 
-function ketteErschoepft(zustand, runden, { url, quelle }) {
+function ketteErschoepft(zustand, runden, { url, quelle }, zusatz) {
   const eintraege = [...zustand];
   const echte = eintraege.filter(([, k]) => k.art !== 'alias');
 
@@ -448,6 +676,7 @@ function ketteErschoepft(zustand, runden, { url, quelle }) {
 
   const liste = eintraege.map(([m, k]) => `${m}: ${beschreibe(k).text}`).join('; ');
   const teile = [`Kein Modell der Kette hat geantwortet (${runden} ${runden === 1 ? 'Runde' : 'Runden'}). ${liste}.`];
+  if (zusatz) teile.push(zusatz);
   const arten = new Set(echte.map(([, k]) => k.art));
   if (arten.has('ueberlastet')) {
     teile.push('Ueberlastung ist voruebergehend und kein Kontingentproblem, in einigen Minuten erneut versuchen.');
@@ -470,38 +699,6 @@ function leereAntwort(antwort) {
       `auswertbaren Text geliefert.${fehler} Versuche es mit einer konkreteren Frage oder einem kuerzeren Ausschnitt.`,
     'leere_antwort',
   );
-}
-
-/**
- * Eigener undici-Agent fuer den Analyse-Aufruf, ohne headersTimeout und
- * bodyTimeout.
- *
- * Node schickt fetch ueber undici, dessen globaler Agent nach 300 Sekunden
- * ohne Antwortkopf abbricht. Ein nicht gestreamter interactions-Aufruf
- * liefert den Kopf erst mit dem fertigen Ergebnis, lange agentic-Analysen
- * scheiterten so nach fuenf Minuten mit "fetch failed". Ohne die beiden
- * Fristen bleibt timeout_ms die einzige.
- *
- * Node exportiert die Agent-Klasse nicht. Sie steckt aber im globalen
- * Dispatcher, den `new Request` beim ersten Mal anlegt, so geht es ohne
- * neue Dependency. Klappt das nicht, bleibt es beim globalen Dispatcher.
- */
-function dispatcherOhneFristen() {
-  if (dispatcherCache !== undefined) return dispatcherCache;
-  dispatcherCache = null;
-  try {
-    void new Request('http://localhost/');
-    const Agent = globalThis[Symbol.for('undici.globalDispatcher.1')]?.constructor;
-    if (typeof Agent === 'function') dispatcherCache = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
-  } catch {
-    // Etwa ein fremder ProxyAgent, der ohne Pflichtangaben nicht startet.
-  }
-  return dispatcherCache;
-}
-
-function dispatcherOption() {
-  const dispatcher = dispatcherOhneFristen();
-  return dispatcher ? { fetch_options: { dispatcher } } : {};
 }
 
 function statusVon(fehler) {
@@ -607,13 +804,24 @@ async function pruefeKey(client) {
  * @param {boolean|null} [kontext.keyGueltig]
  * @param {number|null} [kontext.sekunden]
  */
-export function uebersetzeFehler(fehler, { url = '', quelle = 'youtube', keyGueltig = null, sekunden = null } = {}) {
+export function uebersetzeFehler(
+  fehler,
+  { url = '', quelle = 'youtube', keyGueltig = null, sekunden = null, art: vorgabe, gesamtfrist = false } = {},
+) {
   const status = statusVon(fehler);
   const roh = fehlerText(fehler);
-  const art = klassifiziere(fehler).art;
+  const art = vorgabe ?? klassifiziere(fehler).art;
 
   if (art === 'abbruch') {
     return new FehlerGemini('Die Analyse wurde abgebrochen, bevor Gemini geantwortet hat.', 'abgebrochen', fehler);
+  }
+  if (art === 'timeout' && gesamtfrist) {
+    return new FehlerGemini(
+      'Die Gesamtfrist fuer diesen Aufruf ist abgelaufen (GEMINI_GESAMT_TIMEOUT_MS, Standard 15 Minuten). ' +
+        'Grenze die Analyse mit "start"/"end" auf einen Ausschnitt ein oder versuche es spaeter erneut.',
+      'timeout',
+      fehler,
+    );
   }
   if (art === 'timeout') {
     const dauer = sekunden === null ? '' : ` (nach ${sekunden} s)`;
