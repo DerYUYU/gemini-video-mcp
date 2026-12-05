@@ -28,8 +28,10 @@ Jeder Fall zählt gegen das Tageskontingent des Modells.
   Zeitstempel.“
 - **Kurzfrage:** „Wie viele Elefanten sind zu sehen? Ein Satz.“
 
-Qualität `schnell` (thinking_level `low`, max_output_tokens 16384), sofern
-nicht anders angegeben.
+Qualität `schnell` mit thinking_level `low` und max_output_tokens 16384,
+sofern nicht anders angegeben. Das war der Stand bis zum Abschnitt
+„Denktiefe low sieht lange Videos nicht an“ unten, seitdem nutzt `schnell`
+`medium`.
 
 ## Agentic, ganzes Video
 
@@ -99,6 +101,25 @@ außer in der letzten Zeile (`medium`).
 Beide Antworten: „zwei Elefanten“, richtig. `low` spart hier etwa 40 % der
 Denk-Tokens. Im statischen Modus fiel das Denken bei `low` ganz weg (0 Tokens),
 ohne erkennbaren Qualitätsverlust. `gruendlich` nutzt `high`.
+
+### Denktiefe low sieht lange Videos nicht an
+
+Messung des Orchestrators und Gegenmessung, Video `arj7oStGLkU` (TED-Talk,
+14 min), Standardprompt (volle Analyse), 3.6-flash:
+
+| thinking_level | Tokens gesamt | Werkzeug nach Art | Denken | Dauer |
+|---|---|---|---|---|
+| Standard des Modells (Stand vor Etappe 4) | 33.235 | mit Video | | |
+| `low` | 3.816 | nur Text 417, **kein Video** | | 20 s |
+| `medium` | 23.973 | Video 11.616, Text 2.016 | 7.379 | 45 s |
+
+Mit `low` hat das Modell das Video gar nicht angesehen und trotzdem
+35 Zeitstempel geliefert, aus Titel und Beschreibung. Bei den kurzen Videos
+oben fiel das nicht auf, weil 3.6-flash dort wenigstens kurz hinsah
+(1.197 bis 3.300 Video-Tokens). Deshalb gilt für `schnell` jetzt `medium`.
+Zusätzlich prüft der Server jede agentic-Antwort: ohne einen einzigen
+Video-Token fragt er dasselbe Modell einmal mit `high` und der Anweisung, das
+Video anzusehen, und warnt, wenn auch das nichts bringt.
 
 ## Folgefragen (Punkt 30)
 

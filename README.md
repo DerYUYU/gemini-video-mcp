@@ -50,9 +50,11 @@ server therefore uses `interactions` throughout. The `processing` field that
 selects the mode does not exist on `generateContent` at all; sending it there
 returns `400 INVALID_ARGUMENT: Unknown name "processing"`.
 
-Current measurements, 5 December 2026, quality `schnell`, prompt asking for a
-short summary plus 6 to 8 timestamped observations (who, what is said or sung,
-places, clothing, objects). Full details and the measuring script are in
+Current measurements, 5 December 2026, quality `schnell` (at the time with
+`thinking_level: low`), prompt asking for a short summary plus 6 to 8
+timestamped observations (who, what is said or sung, places, clothing,
+objects). The last row uses the current setting (`medium`) and no prompt, that
+is the full default analysis. Full details and the measuring script are in
 [docs/messungen.md](docs/messungen.md).
 
 | Video | Length | Mode | Model | Tokens | Time |
@@ -63,6 +65,7 @@ places, clothing, objects). Full details and the measuring script are in
 | Never Gonna Give You Up | 3:33 | agentic | gemini-3.8-flash | 9,831 | 19 s |
 | Gangnam Style | 4:12 | agentic | gemini-3.6-flash | 8,084 | 44 s |
 | Gangnam Style | 4:12 | agentic | gemini-3.8-flash | 11,060 | 21 s |
+| TED talk (`arj7oStGLkU`) | 14 min | agentic | gemini-3.6-flash | 23,973 | 45 s |
 
 In agentic mode the cost barely grows with the length of the video. Static mode
 pays for every second: about 5,800 tokens for one minute at `low`, about 2,850
@@ -474,9 +477,19 @@ instead of surfacing an error. There are two chains, chosen with `qualitaet`:
 | `schnell` (default) | `gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite` |
 | `gruendlich` | `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` |
 
-`schnell` also asks the model to think less (`thinking_level: low`), which
-saved about 40 % of the thinking tokens in a measurement without changing the
-answer. `gruendlich` uses `high`. In a blind comparison on three videos both
+`schnell` asks the model for medium thinking (`thinking_level: medium`),
+`gruendlich` for `high`. `low` was tried and dropped: on a 14-minute talk
+`gemini-3.6-flash` then answered from title and description alone, with 35
+timestamps but without looking at a single frame.
+
+**The server checks that the video was actually watched.** If an agentic
+answer comes back without any video tokens, the same model is asked once more
+with `thinking_level: high` and an explicit instruction to watch the video. The
+notes say so. If the second answer has no video tokens either, a warning at the
+top says that the answer probably comes from title, description or prior
+knowledge.
+
+In a blind comparison on three videos both
 first models described scenes, people and clothing equally well, but
 `gemini-3.8-flash` placed song lines and timestamps correctly where
 `gemini-3.6-flash` was off on one music video. For exact timestamps use
