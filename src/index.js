@@ -17,6 +17,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 
 import { analyseVideo, formatiere, MODI, DETAILSTUFEN } from './analyze.js';
+import { QUALITAETEN } from './gemini.js';
 import { istLokalerPfad, pruefeLokaleDatei, stelleBereit, loescheLokal, zustandLokal } from './lokal.js';
 
 const HIER = dirname(fileURLToPath(import.meta.url));
@@ -94,7 +95,15 @@ server.registerTool(
         .describe(
           '"normal" (Default) oder "hoch". "hoch" erzwingt den statischen Modus mit hoher Aufloesung ' +
             '(~300 statt ~100 Tokens pro Videosekunde) -- sinnvoll fuer Bildschirmtexte, Code oder ' +
-            'feine Bilddetails, nur zusammen mit einem kurzen Ausschnitt empfehlenswert.',
+            'feine Bilddetails. Nur mit "start" und "end" und hoechstens 5 Minuten Ausschnitt erlaubt.',
+        ),
+      qualitaet: z
+        .enum(QUALITAETEN)
+        .optional()
+        .describe(
+          '"schnell" (Default) beginnt mit gemini-3.6-flash, "gruendlich" mit gemini-3.8-flash ' +
+            '(langsamer, bei langen Videos mehrere Minuten). Bei Ueberlastung oder erschoepftem ' +
+            'Kontingent wird automatisch auf das naechste Modell ausgewichen.',
         ),
     },
     annotations: { readOnlyHint: true, openWorldHint: true },

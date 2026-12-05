@@ -125,9 +125,10 @@ export function pruefeLokaleDatei(eingabe) {
  *
  * @param {{pfad: string, groesse: number, mtimeMs: number, mimeTyp: string}} datei
  * @param {(text: string) => void} [melde]
+ * @param {{client?: object}} [opt]
  * @returns {Promise<{name: string, uri: string, mimeTyp: string, ablauf: string|null, wiederverwendet: boolean}>}
  */
-export function stelleBereit(datei, melde = () => {}) {
+export function stelleBereit(datei, melde = () => {}, { client } = {}) {
   const name = anzeigename(datei);
   const aktiv = laufend.get(name);
   if (aktiv) {
@@ -136,13 +137,14 @@ export function stelleBereit(datei, melde = () => {}) {
   }
 
   const auftrag = (async () => {
-    const vorhanden = await findeHochgeladene(datei.pfad);
+    client ??= holeClient();
+    const vorhanden = await findeHochgeladene(datei.pfad, client);
     const passend = vorhanden
       .filter((f) => f.displayName === name && f.sizeBytes === String(datei.groesse) && brauchbar(f))
       .sort((a, b) => Date.parse(b.expirationTime ?? 0) - Date.parse(a.expirationTime ?? 0))[0];
 
     // Veraltete Versionen derselben Datei belegen nur Speicher im Projekt.
-    for (const f of vorhanden) if (f !== passend) await loescheDatei(f.name);
+    for (const f of vorhanden) if (f !== passend) await loescheDatei(f.name, client);
 
     if (passend?.state === 'ACTIVE' && passend.uri) {
       melde('Bereits hochgeladene Datei gefunden, kein neuer Upload noetig.');
@@ -151,17 +153,17 @@ export function stelleBereit(datei, melde = () => {}) {
 
     if (passend) {
       melde('Datei liegt schon bei Google und wird noch verarbeitet, warte darauf.');
-      const fertig = await warteAufAktiv(holeClient(), passend, verarbeitungTimeout());
+      const fertig = await warteAufAktiv(client, passend, verarbeitungTimeout());
       if (!fertig.uri) {
-        await loescheDatei(fertig.name);
+        await loescheDatei(fertig.name, client);
         throw new FehlerGemini('Die hochgeladene Datei hat keine URI erhalten.', 'upload_unvollstaendig');
       }
       return ergebnis(fertig, datei, true);
     }
 
     melde(`Lade ${gb(datei.groesse)} zur Gemini Files API hoch.`);
-    const neu = await ladeHoch(datei.pfad, datei.mimeTyp, name, verarbeitungTimeout());
-    const details = await holeClient().files.get({ name: neu.name }).catch(() => null);
+    const neu = await ladeHoch(datei.pfad, datei.mimeTyp, name, { timeoutMs: verarbeitungTimeout(), client });
+    const details = await client.files.get({ name: neu.name }).catch(() => null);
     return ergebnis({ ...details, ...neu, mimeType: neu.mimeTyp }, datei, false);
   })().finally(() => laufend.delete(name));
 
@@ -175,11 +177,11 @@ export function stelleBereit(datei, melde = () => {}) {
  *
  * @returns {Promise<{geloescht: number, fehlgeschlagen: number, laeuftNoch: boolean}>}
  */
-export async function loescheLokal(eingabe) {
+export async function loescheLokal(eingabe, { client = holeClient() } = {}) {
   const pfad = resolve(ohneAnfuehrungszeichen(eingabe));
-  const vorhanden = await findeHochgeladene(pfad);
+  const vorhanden = await findeHochgeladene(pfad, client);
   let geloescht = 0;
-  for (const f of vorhanden) if (await loescheDatei(f.name)) geloescht += 1;
+  for (const f of vorhanden) if (await loescheDatei(f.name, client)) geloescht += 1;
   const laeuftNoch = [...laufend.keys()].some((n) => n.startsWith(pfadPraefix(pfad)));
   return { geloescht, fehlgeschlagen: vorhanden.length - geloescht, laeuftNoch };
 }
@@ -189,7 +191,7 @@ export async function loescheLokal(eingabe) {
  *
  * @returns {Promise<{pfad: string, laeuftNoch: boolean, kopien: Array<{name: string, zustand: string, ablauf: string|null, aktuell: boolean}>}>}
  */
-export async function zustandLokal(eingabe) {
+export async function zustandLokal(eingabe, { client = holeClient() } = {}) {
   const pfad = resolve(ohneAnfuehrungszeichen(eingabe));
   let aktuellerName = null;
   try {
@@ -197,7 +199,7 @@ export async function zustandLokal(eingabe) {
   } catch {
     // Lokale Datei fehlt oder ist ungueltig: Kopien bei Google trotzdem anzeigen.
   }
-  const kopien = (await findeHochgeladene(pfad)).map((f) => ({
+  const kopien = (await findeHochgeladene(pfad, client)).map((f) => ({
     name: f.name,
     zustand: f.state ?? 'unbekannt',
     ablauf: f.expirationTime ?? null,
@@ -208,11 +210,11 @@ export async function zustandLokal(eingabe) {
 }
 
 /** Alle Dateien im Projekt, die zu diesem Pfad gehoeren. */
-async function findeHochgeladene(pfad) {
+async function findeHochgeladene(pfad, client) {
   const praefix = pfadPraefix(pfad);
   const treffer = [];
   try {
-    const seiten = await holeClient().files.list({ config: { pageSize: 100 } });
+    const seiten = await client.files.list({ config: { pageSize: 100 } });
     for await (const f of seiten) if (f?.displayName?.startsWith(praefix)) treffer.push(f);
   } catch (fehler) {
     if (fehler instanceof FehlerGemini) throw fehler;

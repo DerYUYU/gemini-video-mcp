@@ -57,6 +57,30 @@ function videoId(u) {
   return null;
 }
 
+/**
+ * Holt den Videotitel ueber oEmbed, ohne Key und ohne Kontingent. Best effort
+ * mit kurzer Frist: liefert null statt zu werfen.
+ *
+ * @param {string} url  Normalisierte watch-URL.
+ * @param {{timeoutMs?: number}} [opt]
+ * @returns {Promise<string|null>}
+ */
+export async function holeYoutubeTitel(url, { timeoutMs = 3000 } = {}) {
+  try {
+    const antwort = await fetch(
+      `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`,
+      { signal: AbortSignal.timeout(timeoutMs) },
+    );
+    if (!antwort.ok) return null;
+    const titel = (await antwort.json())?.title;
+    if (typeof titel !== 'string') return null;
+    const sauber = titel.replace(/\s+/g, ' ').trim();
+    return sauber ? sauber.slice(0, 200) : null;
+  } catch {
+    return null;
+  }
+}
+
 export class FehlerUrl extends Error {
   constructor(nachricht) {
     super(nachricht);

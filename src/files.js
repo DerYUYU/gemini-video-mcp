@@ -22,11 +22,12 @@ const ABFRAGE_ABSTAND_MS = 2000;
  * @param {string} pfad
  * @param {string} mimeTyp
  * @param {string} [anzeigename]
- * @param {number} [timeoutMs]  Wartezeit auf ACTIVE, sonst UPLOAD_TIMEOUT_MS bzw. 5 Minuten.
+ * @param {object} [opt]
+ * @param {number} [opt.timeoutMs]  Wartezeit auf ACTIVE, sonst UPLOAD_TIMEOUT_MS bzw. 5 Minuten.
+ * @param {object} [opt.client]     Gemini-Client, sonst holeClient().
  * @returns {Promise<{name: string, uri: string, mimeTyp: string}>}
  */
-export async function ladeHoch(pfad, mimeTyp, anzeigename, timeoutMs = verarbeitungTimeout()) {
-  const client = holeClient();
+export async function ladeHoch(pfad, mimeTyp, anzeigename, { timeoutMs = verarbeitungTimeout(), client = holeClient() } = {}) {
 
   let datei;
   try {
@@ -54,7 +55,7 @@ export async function ladeHoch(pfad, mimeTyp, anzeigename, timeoutMs = verarbeit
 
   if (!fertig.uri) {
     // Die Datei existiert bei Google, ist aber unbrauchbar -- weg damit.
-    await loescheDatei(fertig.name);
+    await loescheDatei(fertig.name, client);
     throw new FehlerGemini(
       'Die hochgeladene Datei hat keine URI erhalten und laesst sich nicht analysieren.',
       'upload_unvollstaendig',
@@ -71,7 +72,7 @@ export async function warteAufAktiv(client, datei, timeoutMs = verarbeitungTimeo
 
   while (aktuell?.state === 'PROCESSING' || aktuell?.state === 'STATE_UNSPECIFIED') {
     if (Date.now() > bis) {
-      await loescheDatei(aktuell.name);
+      await loescheDatei(aktuell.name, client);
       throw new FehlerGemini(
         `Gemini hat das Video nicht innerhalb von ${Math.round(timeoutMs / 1000)} ` +
           'Sekunden verarbeitet. Bei langen Videos kann das vorkommen -- erneut versuchen oder ' +
@@ -95,7 +96,7 @@ export async function warteAufAktiv(client, datei, timeoutMs = verarbeitungTimeo
 
   if (aktuell?.state === 'FAILED') {
     const grund = aktuell?.error?.message ? ` Meldung: ${aktuell.error.message}` : '';
-    await loescheDatei(aktuell.name);
+    await loescheDatei(aktuell.name, client);
     throw new FehlerGemini(
       `Gemini konnte das hochgeladene Video nicht verarbeiten.${grund} Moeglicherweise ist die ` +
         'Datei beschaedigt oder das Format wird nicht unterstuetzt.',
@@ -114,10 +115,10 @@ export async function warteAufAktiv(client, datei, timeoutMs = verarbeitungTimeo
  *
  * @returns {Promise<boolean>} true, wenn geloescht wurde.
  */
-export async function loescheDatei(name) {
+export async function loescheDatei(name, client) {
   if (!name) return false;
   try {
-    await holeClient().files.delete({ name });
+    await (client ?? holeClient()).files.delete({ name });
     return true;
   } catch {
     return false;
@@ -125,9 +126,9 @@ export async function loescheDatei(name) {
 }
 
 /** Nur fuer Tests: prueft, ob eine Datei bei Google noch existiert. */
-export async function existiertDatei(name) {
+export async function existiertDatei(name, client) {
   try {
-    const d = await holeClient().files.get({ name });
+    const d = await (client ?? holeClient()).files.get({ name });
     return Boolean(d?.name);
   } catch {
     return false;
