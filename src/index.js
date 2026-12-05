@@ -41,8 +41,9 @@ const server = new McpServer(
       'Analysiert oeffentliche Videos von YouTube und Instagram sowie eigene Videodateien per lokalem ' +
       'Pfad mit Google Gemini. Tonspur und Bild ' +
       'werden gemeinsam ausgewertet, ein separates Transkript ist nicht noetig. Fuer ganze Videos den ' +
-      'Default-Modus "auto" (agentic) nutzen -- er ist um ein Vielfaches guenstiger als die statische ' +
-      'Verarbeitung. Eigene Videodateien gehen per vollstaendigem lokalem Pfad (z. B. ' +
+      'Default-Modus "auto" nutzen: er nimmt agentic, das ein ganzes Video je nach Laenge fuer etwa ' +
+      '3.000 bis 11.000 Tokens ansieht (gemessen 12/2026), waehrend static jede Videosekunde mit etwa ' +
+      '100 Tokens bezahlt. Eigene Videodateien gehen per vollstaendigem lokalem Pfad (z. B. ' +
       'C:\\Videos\\vortrag.mp4). Sie werden einmal hochgeladen und bleiben 48 Stunden fuer ' +
       'Folgefragen liegen. Ablauf fuer lange Videos: erst manage_local_video mit action "upload", ' +
       'dann analyze_video ohne start/end fuer die Uebersicht mit Kapiteln, dann Kapitel fuer Kapitel ' +
@@ -65,7 +66,9 @@ server.registerTool(
       'Bild-Karussells, lassen sich nicht analysieren. Lokale Dateien (mp4, mov, webm, avi, wmv, ' +
       'mpeg, mpg, flv, 3gp, hoechstens 2 GB) werden beim ersten Aufruf hochgeladen und bei ' +
       'Folgefragen zur unveraenderten Datei wiederverwendet statt erneut hochgeladen. Bei grossen ' +
-      'Dateien vorher manage_local_video mit action "upload" aufrufen.',
+      'Dateien vorher manage_local_video mit action "upload" aufrufen. Im kostenlosen Tarif darf ' +
+      'Google eingereichte Inhalte zur Verbesserung seiner Produkte nutzen; private Videos deshalb nur ' +
+      'bewusst hochladen.',
     inputSchema: {
       url: z
         .string()
@@ -86,9 +89,11 @@ server.registerTool(
         .enum(MODI)
         .optional()
         .describe(
-          '"agentic" (Default ueber auto): Gemini navigiert selbst durchs Video, ~90 % guenstiger und ' +
-            'vollstaendiger bei langen Videos. "static": Frame-fuer-Frame, erlaubt exakte Zeit-Offsets ' +
-            'und hohe Aufloesung, aber teuer. "auto": agentic, ausser bei engem Ausschnitt.',
+          '"agentic": Gemini sieht sich die relevanten Stellen selbst an, ein ganzes Video kostet ' +
+            'gemessen etwa 3.000 bis 11.000 Tokens, kaum abhaengig von der Laenge. "static": Bild fuer ' +
+            'Bild, etwa 100 Tokens pro Videosekunde, exakte Zeit-Offsets und feinere Aufloesung moeglich. ' +
+            '"auto" (Default): static bei Ausschnitten bis 5 Minuten und bei ganzen Instagram-Videos ' +
+            'oder lokalen Dateien bis 60 Sekunden, sonst agentic.',
         ),
       start: z
         .union([z.string(), z.number()])
@@ -189,7 +194,8 @@ server.registerTool(
       'hochgeladen. "delete" loescht alle Kopien dieser Datei bei Google, die lokale Datei bleibt ' +
       'unberuehrt. "delete_all" loescht alle Kopien dieses Servers (lokale Dateien und ' +
       'Instagram), Dateien anderer Programme bleiben. Ohne Loeschen verfallen Kopien nach 48 ' +
-      'Stunden. Zum Nachsehen ohne Aenderung dient video_status.',
+      'Stunden. Zum Nachsehen ohne Aenderung dient video_status. Im kostenlosen Tarif darf Google ' +
+      'eingereichte Inhalte zur Verbesserung seiner Produkte nutzen; private Videos nur bewusst hochladen.',
     inputSchema: {
       action: z
         .enum(['upload', 'delete', 'delete_all'])

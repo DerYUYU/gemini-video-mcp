@@ -24,7 +24,7 @@ import { zahlAusUmgebung, bereinigeEingabe } from './hilfen.js';
 
 /**
  * Von Gemini unterstuetzte Videoformate laut
- * https://ai.google.dev/gemini-api/docs/video-understanding (Stand 2026-09).
+ * https://aistudio.google.com/docs/video-understanding (Stand 2026-09, Adresse 2026-12).
  * MKV steht dort nicht, deshalb fehlt es hier bewusst.
  */
 export const LOKAL_MIME = {
