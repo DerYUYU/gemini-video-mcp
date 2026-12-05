@@ -45,3 +45,16 @@ test('ausdruecklich static ohne Ausschnitt bleibt erlaubt, mit Warnung', () => {
   assert.equal(p.modus, 'static');
   assert.ok(p.hinweise.some((h) => h.includes('sehr teuer')));
 });
+
+test('detail mittel ist static medium, nur mit engem Ausschnitt', () => {
+  assert.throws(() => plan({ detail: 'mittel' }), { name: 'FehlerEingabe' });
+  const p = plan({ detail: 'mittel', start: 0, end: 60 });
+  assert.equal(p.modus, 'static');
+  assert.equal(p.resolution, 'medium');
+});
+
+test('Begruendung ist kurz und nennt den Grund, ohne Dauerhinweis zur Aufloesung', () => {
+  assert.match(plan({}).begruendung, /ganzes Video/);
+  assert.match(plan({ start: 0, end: 60 }).begruendung, /bis 5 min/);
+  assert.equal(plan({ start: 0, end: 60 }).hinweise.length, 0);
+});

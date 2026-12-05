@@ -83,3 +83,10 @@ test('enger Ausschnitt geht static mit Offsets an die API', async () => {
   assert.deepEqual(video.processing, { type: 'static', start_offset: '5s', end_offset: '15s' });
   assert.equal(video.resolution, 'low');
 });
+
+test('Moduszeile nennt die Begruendung, t= in der URL wird als Hinweis gemeldet', async () => {
+  const { text } = await analysiere({ [M1]: [okAntwort(M1, 'Antwort')] }, { url: 'https://youtu.be/jNQXAC9IVRw?t=1m30s' });
+  assert.match(text, /\*\*Modus:\*\* agentic \(auto, ganzes Video/);
+  assert.match(text, /Zeitmarke t=1m30s/);
+  assert.match(text, /start: "1:30"/);
+});
