@@ -81,8 +81,8 @@ existiert auf `generateContent` gar nicht und quittiert dort mit
 
 - `mode: "auto"` nimmt static bei einem Ausschnitt mit Anfang und Ende bis
   300 Sekunden und bei ganzen Instagram-Videos oder lokalen Dateien bis
-  60 Sekunden (`KURZCLIP_MAX_S`, Dauer von yt-dlp bzw. aus den Metadaten der
-  Files API), sonst agentic. `detail: "mittel"` und `"hoch"` sind immer eine
+  60 Sekunden (`KURZCLIP_MAX_S`, Dauer aus den Metadaten der Files API, yt-dlp
+  meldet bei Instagram meist "NA"), sonst agentic. `detail: "mittel"` und `"hoch"` sind immer eine
   bewusste Entscheidung.
 - `qualitaet` waehlt die Modellkette und `thinking_level`, Standard ist
   `gruendlich` (Yilcay, 05.12.2026: Zuverlaessigkeit vor Dauer). `GEMINI_MODEL` gilt

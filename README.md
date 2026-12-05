@@ -240,7 +240,13 @@ visually, and a closing assessment.
 Every answer starts with a header: video, title, mode with the reason it was
 chosen, model, token usage broken down, and duration. Warnings that affect
 reliability, for instance an answer from the small fallback model, come first.
-Abbreviated real output:
+When the call took more than one attempt, a line **Versuche** lists every
+attempt with its outcome and duration, every pause and every wait for a free
+slot, for example
+`gemini-3.8-flash ueberlastet (HTTP 503) nach 212 s; gemini-4-hydrogen Antwort nach 181 s`.
+For Instagram and new local uploads, a line **Vorbereitung** gives the time
+spent on download and on upload plus processing at Google. Together they
+explain where the duration went. Abbreviated real output:
 
 ```markdown
 **Video:** https://www.youtube.com/watch?v=jNQXAC9IVRw
@@ -307,8 +313,8 @@ range it gets expensive fast on long videos.
 | Whole Instagram video or local file of 60 seconds or less | `static`, resolution `low` |
 | Any other whole video | `agentic` |
 
-The length of an Instagram video comes from yt-dlp, the length of a local file
-from Google's file metadata. For YouTube it is not known in advance, so whole
+The length comes from Google's file metadata after the upload, for Instagram
+as well as for local files; yt-dlp usually reports no length for Instagram. For YouTube it is not known in advance, so whole
 YouTube videos always go agentic. An explicit `mode` is honoured, except that
 `mittel` and `hoch` always require `static`; such an override is reported in
 the notes ("Hinweise").
@@ -435,10 +441,16 @@ be deleted.
 ## Timeouts and long calls
 
 The server limits itself: a single attempt at one model may take up to
-10 minutes (`GEMINI_TIMEOUT_MS`), the whole call including fallbacks and pauses
-up to 15 minutes (`GEMINI_GESAMT_TIMEOUT_MS`). Each further attempt only gets
-the time that is left. If an attempt runs into its limit, the server tries the
-fastest model once before giving up.
+7 minutes (`GEMINI_TIMEOUT_MS`), the whole call up to 15 minutes
+(`GEMINI_GESAMT_TIMEOUT_MS`). For YouTube and Instagram the 15 minutes count
+from the start of the call, including the Instagram download and upload; for
+local files they start after the upload, which has its own limit. Each further
+attempt only gets the time that is left. If an attempt runs into its limit,
+the server tries the fastest model once before giving up.
+
+The 7 minutes come from an end-to-end test on 5 December 2026: the slowest
+successful answer took 351 s, while an attempt that never answered used up
+the old 10-minute limit and two thirds of the whole call.
 
 While a call runs, the server sends a progress notification every minute and
 whenever something happens (a model is overloaded, the next one is asked, the
@@ -492,9 +504,14 @@ timestamps but without looking at a single frame.
 **The server checks that the video was actually watched.** If an agentic
 answer comes back without any video tokens, the same model is asked once more
 with `thinking_level: high` and an explicit instruction to watch the video. The
-notes say so. If the second answer has no video tokens either, a warning at the
-top says that the answer probably comes from title, description or prior
-knowledge.
+notes say so. If the second answer has no video tokens either, the call fails
+with a clear error instead of returning an analysis made up from title,
+description or prior knowledge. The small `lite` model did not watch the video
+even when told to, so an answer from it without video tokens fails right away.
+That usually means the larger models were overloaded: asking again a few
+minutes later, or choosing a range with `start` and `end`, helps. `lite`
+stays in both chains, because when it does watch the video its answer (with a
+warning) is better than none.
 
 In a blind comparison on three videos both
 first models described scenes, people and clothing equally well, but
@@ -619,7 +636,13 @@ therefore puts its deadline into the signal itself
 Measured on the same one-minute range: 5,461 video tokens either way, same
 answer.
 
-**6. There is no field for "audio only" or "frames only".**
+**6. Small on-screen text can be misread.**
+In the end-to-end test a repository name shown on screen as `strelov1` came
+back as `streitox`. This is a limit of the model, not of the server. For exact
+names, URLs or code, ask about a short range with `detail: "hoch"` and check
+the result.
+
+**7. There is no field for "audio only" or "frames only".**
 `StaticMediaProcessing` knows `start_offset`, `end_offset` and `fps`, nothing
 else. Lowering `fps` is the only way to make a long video cheaper in static
 mode.
@@ -663,7 +686,7 @@ so they cost no quota and need no key. Real behaviour is checked with
 | `GEMINI_API_KEY` | yes | | Key from Google AI Studio |
 | `GEMINI_MODEL` | no | `gemini-3.6-flash` | First model of the `schnell` chain |
 | `GEMINI_MODEL_FALLBACKS` | no | see chains above | Comma-separated models tried after the first one, or `none` to switch the fallback off |
-| `GEMINI_TIMEOUT_MS` | no | `600000` | Limit for one attempt at one model, in milliseconds |
+| `GEMINI_TIMEOUT_MS` | no | `420000` | Limit for one attempt at one model, in milliseconds |
 | `GEMINI_GESAMT_TIMEOUT_MS` | no | `900000` | Limit for a whole call including fallbacks and pauses |
 | `YTDLP_PATH` | no | `yt-dlp` from `PATH` | Full path to the yt-dlp executable (Instagram only) |
 | `YTDLP_TIMEOUT_MS` | no | `300000` | Timeout for the Instagram download |
