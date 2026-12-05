@@ -160,3 +160,39 @@ test('yt-dlp: Dauer wird aus der Ausgabe gelesen', async () => {
     await entferneVerzeichnis(d.verzeichnis);
   }
 });
+
+const OHNE_VIDEO = {
+  usage: { total_tokens: 3816, total_tool_use_tokens: 417, tool_use_tokens_by_modality: [{ modality: 'text', tokens: 417 }] },
+};
+const MIT_VIDEO = {
+  usage: { total_tokens: 23973, total_tool_use_tokens: 13632, tool_use_tokens_by_modality: [{ modality: 'video', tokens: 11616 }] },
+};
+
+test('agentic ohne Video-Tokens: einmal dasselbe Modell mit Pflicht zum Ansehen und high', async () => {
+  const modelle = { [M1]: [okAntwort(M1, 'aus dem Titel', OHNE_VIDEO), okAntwort(M1, 'angesehen', MIT_VIDEO)] };
+  const { bodies, text, ergebnis } = await frage({ prompt: 'Worum geht es?' }, { modelle });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].generation_config.thinking_level, 'medium');
+  assert.equal(bodies[1].generation_config.thinking_level, 'high');
+  assert.equal(bodies[1].generation_config.max_output_tokens, QUALITAETS_EINSTELLUNG.schnell.max_output_tokens);
+  assert.match(bodies[1].input[1].text, /^Worum geht es\?\n\nSieh dir das Video selbst an/);
+  assert.match(text, /angesehen/);
+  assert.equal(ergebnis.tokens, 23973);
+  assert.match(text, /Der erste Versuch \(gemini-3\.6-flash, 3\.816 Tokens\) hat das Video nicht angesehen\. Wiederholt/);
+  assert.doesNotMatch(text, /\*\*Warnung:\*\*/);
+});
+
+test('agentic, auch der zweite Versuch ohne Video-Tokens: Warnung oben', async () => {
+  const modelle = { [M1]: [okAntwort(M1, 'a', OHNE_VIDEO), okAntwort(M1, 'b', OHNE_VIDEO)] };
+  const { bodies, text } = await frage({ prompt: 'x' }, { modelle });
+  assert.equal(bodies.length, 2);
+  assert.match(text, /^> \*\*Warnung:\*\* Das Modell hat das Video nicht angesehen/);
+});
+
+test('static und Folgefrage werden nicht wiederholt, auch ohne Video-Tokens', async () => {
+  const statisch = await frage({ prompt: 'x', start: 0, end: 30 }, { modelle: { [M1]: [okAntwort(M1, 'a', OHNE_VIDEO)] } });
+  assert.equal(statisch.bodies.length, 1);
+  const folge = await frage({ prompt: 'x', folgefrage_zu: 'v1_abc' }, { modelle: { [M1]: [okAntwort(M1, 'a', OHNE_VIDEO)] } });
+  assert.equal(folge.bodies.length, 1);
+  assert.doesNotMatch(folge.text, /Warnung/);
+});
