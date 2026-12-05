@@ -1,0 +1,162 @@
+import { test, beforeEach, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile, chmod } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { analyseVideo, formatiere, fuerKurzclip, KURZCLIP_MAX_S } from '../src/analyze.js';
+import { KETTEN, klassifiziere, leseAntworttext, vergissAliasse, hebeSperrenAuf, QUALITAETS_EINSTELLUNG } from '../src/gemini.js';
+import { ladeInstagramVideo, entferneVerzeichnis } from '../src/ytdlp.js';
+import { starteTestserver, okAntwort, fehlerAntwort, KURZE_PAUSEN } from './hilfe/testserver.js';
+
+const [M1, M2] = KETTEN.schnell;
+const URL = 'https://youtu.be/jNQXAC9IVRw';
+const ordner = await mkdtemp(join(tmpdir(), 'etappe4-test-'));
+
+beforeEach(() => {
+  delete process.env.GEMINI_MODEL;
+  delete process.env.GEMINI_MODEL_FALLBACKS;
+  vergissAliasse();
+  hebeSperrenAuf();
+});
+after(async () => {
+  delete process.env.YTDLP_PATH;
+  await rm(ordner, { recursive: true, force: true });
+});
+
+async function frage(args, { modelle = { [M1]: [okAntwort(M1)] }, dateien } = {}) {
+  const server = await starteTestserver({ modelle, dateien });
+  try {
+    const ergebnis = await analyseVideo(
+      { url: URL, ...args },
+      { client: server.client, pausen: KURZE_PAUSEN, holeTitel: async () => null },
+    );
+    return { ergebnis, text: formatiere(ergebnis), bodies: server.interaktionen().map((a) => a.body) };
+  } finally {
+    await server.schliessen();
+  }
+}
+
+test('qualitaet steuert thinking_level und max_output_tokens', async () => {
+  const schnell = await frage({ prompt: 'x' });
+  assert.deepEqual(schnell.bodies[0].generation_config, QUALITAETS_EINSTELLUNG.schnell);
+  const [G1] = KETTEN.gruendlich;
+  const gruendlich = await frage({ prompt: 'x', qualitaet: 'gruendlich' }, { modelle: { [G1]: [okAntwort(G1)] } });
+  assert.equal(gruendlich.bodies[0].generation_config.thinking_level, 'high');
+});
+
+test('ohne fuer_folgefragen wird nichts gespeichert und keine Interaktion genannt', async () => {
+  const { bodies, text } = await frage({ prompt: 'x' });
+  assert.equal(bodies[0].store, false);
+  assert.doesNotMatch(text, /\*\*Interaktion:\*\*/);
+});
+
+test('fuer_folgefragen speichert und nennt die Interaktionskennung', async () => {
+  const { bodies, text } = await frage({ prompt: 'x', fuer_folgefragen: true });
+  assert.equal(bodies[0].store, true);
+  assert.match(text, /\*\*Interaktion:\*\* interaktion-1 \(fuer Folgefragen/);
+});
+
+test('Folgefrage schickt nur Text mit previous_interaction_id, ohne Video', async () => {
+  const { bodies, text } = await frage({ prompt: 'Und die Jacke?', folgefrage_zu: 'v1_abc' });
+  assert.equal(bodies[0].previous_interaction_id, 'v1_abc');
+  assert.equal(bodies[0].store, true);
+  assert.deepEqual(bodies[0].input, [{ type: 'text', text: 'Und die Jacke?' }]);
+  assert.match(text, /\*\*Modus:\*\* Folgefrage \(zu v1_abc\)/);
+});
+
+test('Folgefrage lehnt Ausschnitt, Modus und fehlenden prompt ab', async () => {
+  await assert.rejects(frage({ prompt: 'x', folgefrage_zu: 'v1_abc', start: 10 }), /"start" gilt nur fuer die erste Frage/);
+  await assert.rejects(frage({ folgefrage_zu: 'v1_abc' }), /braucht "prompt"/);
+  await assert.rejects(frage({ prompt: 'x', folgefrage_zu: 'a b' }), { name: 'FehlerEingabe' });
+});
+
+test('unbekannte Interaktion: klare Meldung, kein Modell wird gesperrt', async () => {
+  const nichtDa = fehlerAntwort(404, 'Interaction v1_alt not found.');
+  await assert.rejects(
+    frage({ prompt: 'x', folgefrage_zu: 'v1_alt' }, { modelle: { [M1]: [nichtDa] } }),
+    (f) => f.name === 'FehlerEingabe' && /fuer_folgefragen: true/.test(f.message),
+  );
+  assert.equal(klassifiziere({ status: 404, message: 'Interaction v1_alt not found.' }).art, 'abgelehnt');
+});
+
+test('fps geht im statischen Modus an die API, im agentic-Modus wird es abgelehnt', async () => {
+  const { bodies, text } = await frage({ prompt: 'x', start: 0, end: 60, fps: 0.25 });
+  assert.equal(bodies[0].input[0].processing.fps, 0.25);
+  assert.match(text, /0\.25 Bilder\/s/);
+  await assert.rejects(frage({ prompt: 'x', fps: 2 }), /"fps" gilt nur im statischen Modus/);
+  await assert.rejects(frage({ prompt: 'x', start: 0, end: 60, fps: 30 }), { name: 'FehlerEingabe' });
+});
+
+test('Antworttext: Zwischentext vor einem Verarbeitungsschritt gehoert nicht dazu', () => {
+  const antwort = {
+    steps: [
+      { type: 'model_output', content: [{ type: 'text', text: 'Ich sehe mir 0:30 an.' }] },
+      { type: 'processing_call' },
+      { type: 'processing_result' },
+      { type: 'thought', content: [{ type: 'text', text: 'geheim' }] },
+      { type: 'model_output', content: [{ type: 'text', text: 'Die Antwort.' }] },
+    ],
+  };
+  assert.equal(leseAntworttext(antwort), 'Die Antwort.');
+  assert.equal(leseAntworttext({ ...antwort, output_text: 'Vom SDK.' }), 'Vom SDK.');
+});
+
+test('Kurzclip: nur im auto-Modus fuer ganze Videos bis zur Grenze', () => {
+  const anfrage = { kurzclipMoeglich: true, processing: 'agentic' };
+  assert.equal(fuerKurzclip(anfrage, KURZCLIP_MAX_S).anfrage.processing.type, 'static');
+  assert.equal(fuerKurzclip(anfrage, KURZCLIP_MAX_S).anfrage.resolution, 'low');
+  assert.equal(fuerKurzclip(anfrage, KURZCLIP_MAX_S + 1).plan, null);
+  assert.equal(fuerKurzclip(anfrage, null).plan, null);
+  assert.equal(fuerKurzclip({ ...anfrage, kurzclipMoeglich: false }, 10).plan, null);
+});
+
+test('Instagram: Kopie aus der letzten Stunde wird ohne Download wiederverwendet, Kurzclip static', async () => {
+  process.env.YTDLP_PATH = join(ordner, 'gibt-es-nicht.exe');
+  const jetzt = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const dateien = [
+    {
+      name: 'files/ig1',
+      displayName: 'instagram-ABC_1-1700000000000',
+      state: 'ACTIVE',
+      uri: 'https://g/files/ig1',
+      mimeType: 'video/mp4',
+      createTime: jetzt,
+      videoMetadata: { videoDuration: '20s' },
+    },
+    { name: 'files/ig2', displayName: 'instagram-ABC_1-x-1700000000001', state: 'ACTIVE', uri: 'u', createTime: jetzt },
+  ];
+  const { bodies, text, ergebnis } = await frage(
+    { url: 'https://www.instagram.com/reel/ABC_1/', prompt: 'x' },
+    { dateien },
+  );
+  assert.equal(bodies[0].input[0].uri, 'https://g/files/ig1');
+  assert.equal(bodies[0].input[0].processing.type, 'static');
+  assert.equal(ergebnis.meta.modus, 'static');
+  assert.match(text, /Clip von 20 s/);
+  assert.match(text, /wiederverwendet, kein neuer Download/);
+});
+
+test('yt-dlp: Dauer wird aus der Ausgabe gelesen', async () => {
+  const js = join(ordner, 'yt.mjs');
+  await writeFile(
+    js,
+    "import { writeFileSync } from 'node:fs';\n" +
+      "const a = process.argv.slice(2); writeFileSync(a[a.indexOf('-o') + 1], 'x');\n" +
+      "console.log('19.5');\n",
+  );
+  const windows = process.platform === 'win32';
+  const pfad = join(ordner, windows ? 'yt.cmd' : 'yt.sh');
+  await writeFile(
+    pfad,
+    windows ? `@echo off\r\n"${process.execPath}" "${js}" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${js}" "$@"\n`,
+  );
+  if (!windows) await chmod(pfad, 0o755);
+  process.env.YTDLP_PATH = pfad;
+  const d = await ladeInstagramVideo('https://www.instagram.com/reel/ABC_1/');
+  try {
+    assert.equal(d.dauerS, 19.5);
+  } finally {
+    await entferneVerzeichnis(d.verzeichnis);
+  }
+});
