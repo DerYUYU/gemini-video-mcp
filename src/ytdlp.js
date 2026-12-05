@@ -55,7 +55,7 @@ export async function ladeInstagramVideo(url, { maxMb = zahlAusUmgebung('MAX_VID
   const verzeichnis = await mkdtemp(join(tmpdir(), TEMP_PRAEFIX));
 
   try {
-    const pfad = await fuehreDownloadAus(url, verzeichnis, maxMb, signal);
+    const { pfad, dauerS } = await fuehreDownloadAus(url, verzeichnis, maxMb, signal);
 
     const { size } = await stat(pfad);
     if (size === 0) {
@@ -75,7 +75,7 @@ export async function ladeInstagramVideo(url, { maxMb = zahlAusUmgebung('MAX_VID
       );
     }
 
-    return { pfad, verzeichnis, groesseMb, mimeTyp: 'video/mp4' };
+    return { pfad, verzeichnis, groesseMb, mimeTyp: 'video/mp4', dauerS };
   } catch (fehler) {
     await entferneVerzeichnis(verzeichnis);
     throw fehler;
@@ -129,7 +129,7 @@ export async function raeumeTempAuf({ alterMs = 60 * 60 * 1000, basis = tmpdir()
  */
 async function fuehreDownloadAus(url, verzeichnis, maxMb, signal) {
   const ziel = join(verzeichnis, 'video.mp4');
-  const { code, stderr } = await rufeYtdlp(
+  const { code, stdout, stderr } = await rufeYtdlp(
     [
       '-f', 'best[ext=mp4]',
       '--no-playlist',
@@ -137,6 +137,10 @@ async function fuehreDownloadAus(url, verzeichnis, maxMb, signal) {
       '--no-part',
       '--retries', '3',
       '--max-filesize', `${Math.round(maxMb)}M`,
+      // Dauer nach dem Download als eigene Zeile auf stdout, fuer die
+      // Moduswahl bei Kurzclips. Feldname statt Vorlage: "%" ginge ueber
+      // cmd.exe nicht sicher durch.
+      '--print', 'after_move:duration',
       '-o', ziel,
       url,
     ],
@@ -162,7 +166,8 @@ async function fuehreDownloadAus(url, verzeichnis, maxMb, signal) {
     );
   }
 
-  return ziel;
+  const dauer = Number(String(stdout).match(/^\s*(\d+(?:\.\d+)?)\s*$/m)?.[1]);
+  return { pfad: ziel, dauerS: Number.isFinite(dauer) && dauer > 0 ? dauer : null };
 }
 
 /**

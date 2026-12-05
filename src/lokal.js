@@ -19,7 +19,7 @@ import { extname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { holeClient, FehlerGemini } from './gemini.js';
-import { ladeHoch, loescheDatei, warteAufAktiv, dateienMitPraefix, LOKAL_PRAEFIX } from './files.js';
+import { ladeHoch, loescheDatei, warteAufAktiv, dateienMitPraefix, dauerAusMetadaten, LOKAL_PRAEFIX } from './files.js';
 import { zahlAusUmgebung, bereinigeEingabe } from './hilfen.js';
 
 /**
@@ -276,6 +276,7 @@ function ergebnis(f, datei, wiederverwendet) {
     uri: f.uri,
     mimeTyp: f.mimeType || datei.mimeTyp,
     ablauf: f.expirationTime ?? null,
+    dauerS: dauerAusMetadaten(f),
     wiederverwendet,
   };
 }

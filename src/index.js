@@ -18,7 +18,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 
-import { analyseVideo, formatiere, MODI, DETAILSTUFEN, FehlerEingabe } from './analyze.js';
+import { analyseVideo, formatiere, MODI, DETAILSTUFEN, FPS_MAX, FehlerEingabe } from './analyze.js';
 import { QUALITAETEN } from './gemini.js';
 import { pruefeLokaleDatei, stelleBereit, loescheLokal, zustandLokal } from './lokal.js';
 import { loescheAlteKopien, listeKopien, loescheAlleKopien } from './files.js';
@@ -115,6 +115,30 @@ server.registerTool(
             '(langsamer, bei langen Videos mehrere Minuten). Bei Ueberlastung oder erschoepftem ' +
             'Kontingent wird automatisch auf das naechste Modell ausgewichen.',
         ),
+      fps: z
+        .number()
+        .positive()
+        .max(FPS_MAX)
+        .optional()
+        .describe(
+          'Bilder pro Sekunde, nur im statischen Modus (Default 1). Weniger (z. B. 0.2) spart bei ' +
+            'Vortraegen und Gespraechen Tokens, mehr hilft bei schnellen Bewegungen.',
+        ),
+      fuer_folgefragen: z
+        .boolean()
+        .optional()
+        .describe(
+          'true speichert Frage und Antwort bei Google, der Kopf nennt dann eine Interaktionskennung ' +
+            'fuer folgefrage_zu. Ohne Angabe wird nichts gespeichert.',
+        ),
+      folgefrage_zu: z
+        .string()
+        .optional()
+        .describe(
+          'Interaktionskennung aus dem Kopf einer frueheren Antwort mit fuer_folgefragen: true. Dann ' +
+            'geht nur "prompt" an Gemini, das Video wird nicht erneut verarbeitet; "url" bleibt dieselbe, ' +
+            'mode, start, end, detail und fps entfallen.',
+        ),
     },
     // Laedt Instagram-Videos und lokale Dateien zu Google hoch, liest also nicht nur.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -123,7 +147,12 @@ server.registerTool(
     const herz = herzschlag(extra);
     try {
       const ergebnis = await analyseVideo(args, { melde: herz.melde, signal: extra?.signal });
-      return antwort(formatiere(ergebnis));
+      // _meta lesen Clients nicht vor, scripts/messen.mjs wertet es aus.
+      const { modellAngefragt, modellGemeldet, usage, status, sekundenGemini, sekundenGesamt, modus, interaktionId } = ergebnis.meta;
+      return {
+        ...antwort(formatiere(ergebnis)),
+        _meta: { modellAngefragt, modellGemeldet, usage, status, sekundenGemini, sekundenGesamt, modus, interaktionId },
+      };
     } catch (fehler) {
       return fehlerAntwort('Analyse fehlgeschlagen', fehler);
     } finally {
@@ -364,3 +393,5 @@ const transport = new StdioServerTransport();
 await server.connect(transport);
 process.stderr.write(`gemini-video-mcp ${VERSION} bereit (stdio)\n`);
 void raeumeBeimStartAuf();
+// Instagram-Kopien bleiben fuer Folgefragen etwa eine Stunde liegen, danach weg.
+setInterval(() => void loescheAlteKopien(), 15 * 60 * 1000).unref();

@@ -192,6 +192,12 @@ export async function loescheAlteKopien({ praefix = INSTAGRAM_PRAEFIX, alterMs =
   return geloescht;
 }
 
+/** Videodauer in Sekunden aus den Metadaten der Files API ("19.5s"), sonst null. */
+export function dauerAusMetadaten(datei) {
+  const wert = Number(String(datei?.videoMetadata?.videoDuration ?? '').replace(/s$/, ''));
+  return Number.isFinite(wert) && wert > 0 ? wert : null;
+}
+
 /**
  * Alle Dateien im Projekt, deren Anzeigename mit einem der Praefixe beginnt.
  * Dateien anderer Programme im selben Projekt werden nur gezaehlt.

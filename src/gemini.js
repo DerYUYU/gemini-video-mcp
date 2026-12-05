@@ -30,6 +30,17 @@ export const KETTEN = Object.freeze({
 export const QUALITAETEN = Object.freeze(Object.keys(KETTEN));
 
 /**
+ * generation_config je Qualitaet. Gemessen in docs/messungen.md: weniger
+ * Denken spart bei "schnell" Zeit und Tokens. max_output_tokens zaehlt bei
+ * Gemini die Denk-Tokens mit, deshalb grosszuegig, sonst wird eine lange
+ * Analyse abgeschnitten (Status "incomplete").
+ */
+export const QUALITAETS_EINSTELLUNG = Object.freeze({
+  schnell: Object.freeze({ thinking_level: 'low', max_output_tokens: 16384 }),
+  gruendlich: Object.freeze({ thinking_level: 'high', max_output_tokens: 32768 }),
+});
+
+/**
  * Von Google als andere Namen bestaetigte Modelle: angefragt -> tatsaechlich.
  * Stehen sie in einer Kette, wird dasselbe Modell nicht zweimal gefragt.
  */
@@ -210,6 +221,9 @@ export function holeClient() {
  * @param {string} [p.systemAnweisung]  Regeln, die immer gelten.
  * @param {'schnell'|'gruendlich'} [p.qualitaet]
  * @param {string} [p.modell]   Erzwingt das erste Modell (nur fuer Tests und Messungen).
+ * @param {object} [p.einstellung]  Ersetzt QUALITAETS_EINSTELLUNG (nur fuer Messungen).
+ * @param {boolean} [p.speichern]  store: true, damit Folgefragen moeglich sind.
+ * @param {string} [p.vorherige]  Kennung der Interaktion, an die die Frage anschliesst.
  * @param {'youtube'|'instagram'|'lokal'} [p.quelle]  Fuer passende Fehlermeldungen.
  * @param {number} [p.timeoutMs]  Hoechstdauer eines Versuchs.
  * @param {number} [p.gesamtMs]   Hoechstdauer des ganzen Aufrufs.
@@ -227,6 +241,9 @@ export async function frageVideo({
   systemAnweisung,
   qualitaet = 'schnell',
   modell,
+  einstellung = QUALITAETS_EINSTELLUNG[qualitaet],
+  speichern = false,
+  vorherige,
   quelle = 'youtube',
   timeoutMs = DEFAULT_TIMEOUT_MS,
   gesamtMs = DEFAULT_GESAMT_MS,
@@ -241,10 +258,14 @@ export async function frageVideo({
   if (resolution) video.resolution = resolution;
   if (mimeTyp) video.mime_type = mimeTyp;
 
-  // store: false, solange es keine Folgefragen gibt: Google muss Frage und
-  // Antwort nicht aufheben (Entscheidung E3).
-  const anfrage = { input: [video, { type: 'text', text: prompt }], store: false };
+  // store nur, wenn Folgefragen gewollt sind: sonst muss Google Frage und
+  // Antwort nicht aufheben (Entscheidung E3). Eine Folgefrage schickt nur den
+  // Text, das Video steckt schon in der gespeicherten Interaktion.
+  const anfrage = vorherige
+    ? { input: [{ type: 'text', text: prompt }], previous_interaction_id: vorherige, store: true }
+    : { input: [video, { type: 'text', text: prompt }], store: Boolean(speichern) };
   if (systemAnweisung) anfrage.system_instruction = systemAnweisung;
+  if (einstellung && Object.keys(einstellung).length) anfrage.generation_config = { ...einstellung };
 
   const ereignis = (text) => {
     log(text);
@@ -350,7 +371,7 @@ export async function frageVideo({
       ereignis(`${modellName} hat eine leere Antwort geliefert, versuche das naechste Modell.`);
       return null;
     }
-    return ergebnis({ antwort, text, modellName, sekunden, zustand: zustandJetzt, runde });
+    return ergebnis({ antwort, text, modellName, sekunden, zustand: zustandJetzt, runde, gespeichert: anfrage.store });
   }
 }
 
@@ -462,7 +483,7 @@ function abgebrochen() {
   return new FehlerGemini('Die Analyse wurde abgebrochen, bevor Gemini geantwortet hat.', 'abgebrochen');
 }
 
-function ergebnis({ antwort, text, modellName, sekunden, zustand, runde }) {
+function ergebnis({ antwort, text, modellName, sekunden, zustand, runde, gespeichert = false }) {
   const usage = antwort.usage ?? {};
   const schritte = Array.isArray(antwort.steps) ? antwort.steps : [];
   return {
@@ -482,6 +503,8 @@ function ergebnis({ antwort, text, modellName, sekunden, zustand, runde }) {
       .filter(([m]) => m !== modellName)
       .map(([m, k]) => ({ modell: m, ...beschreibe(k) })),
     runden: runde,
+    // Nur gespeicherte Interaktionen lassen sich fuer Folgefragen nutzen.
+    interaktionId: gespeichert && typeof antwort.id === 'string' ? antwort.id : null,
   };
 }
 
@@ -552,9 +575,9 @@ export function klassifiziere(fehler) {
   if (status === 404) {
     // Ein abgeschaltetes Modell meldet 404. Betrifft die Meldung dagegen die
     // Datei oder das Video, wuerde jedes Modell gleich scheitern.
-    return { art: /\b(files?|video|uri)\b/i.test(text) ? 'abgelehnt' : 'modell', status };
+    return { art: /\b(files?|video|uri|interactions?)\b/i.test(text) ? 'abgelehnt' : 'modell', status };
   }
-  if (status === 400 && /\bmodels?\b/i.test(text) && !/\b(video|files?|uri|offset|processing)\b/i.test(text)) {
+  if (status === 400 && /\bmodels?\b/i.test(text) && !/\b(video|files?|uri|offset|processing|interactions?)\b/i.test(text)) {
     return { art: 'modell', status };
   }
   if (status === 401 || status === 403) return { art: 'zugriff', status };
@@ -753,14 +776,17 @@ function ursachenCode(fehler) {
  * Reihenfolge und Anzahl variieren, deshalb wird gefiltert statt indiziert.
  */
 export function leseAntworttext(antwort) {
-  const steps = Array.isArray(antwort?.steps) ? antwort.steps : [];
-
-  const ausSteps = textAusSteps(steps.filter((s) => s?.type === 'model_output'));
-  if (ausSteps) return ausSteps;
-
+  // output_text bildet das SDK aus dem Text nach dem letzten Verarbeitungs-
+  // schritt. Zwischentexte des Modells vor einem processing_call ("ich sehe
+  // mir 0:30 an") gehoeren nicht zur Antwort.
   if (typeof antwort?.output_text === 'string' && antwort.output_text.trim()) {
     return antwort.output_text.trim();
   }
+
+  const steps = Array.isArray(antwort?.steps) ? antwort.steps : [];
+  const letzterSchritt = steps.findLastIndex((s) => s?.type && s.type !== 'model_output' && s.type !== 'thought');
+  const nachLetztem = textAusSteps(steps.slice(letzterSchritt + 1).filter((s) => s?.type === 'model_output'));
+  if (nachLetztem) return nachLetztem;
 
   return textAusSteps(steps.filter((s) => s?.type !== 'thought'));
 }
