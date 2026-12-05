@@ -1,10 +1,11 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { frageVideo, modellKette, vergissAliasse, hebeSperrenAuf, KETTEN } from '../src/gemini.js';
+import { frageVideo, modellKette, vergissAliasse, hebeSperrenAuf, KETTEN, STANDARD_QUALITAET } from '../src/gemini.js';
 import { starteTestserver, okAntwort, fehlerAntwort, kontingent429, KURZE_PAUSEN } from './hilfe/testserver.js';
 
-const [M1, M2, M3, M4] = KETTEN.schnell;
+const STANDARD = KETTEN[STANDARD_QUALITAET];
+const [M1, M2, M3, M4] = STANDARD;
 
 beforeEach(() => {
   delete process.env.GEMINI_MODEL;
@@ -34,27 +35,39 @@ async function mitServer(modelle, ablauf, optionen = {}) {
   }
 }
 
-test('Standardkette schnell und gruendlich nach E1', () => {
-  assert.deepEqual(modellKette(), ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+test('Standardkette schnell und gruendlich nach E1, ohne Angabe gruendlich', () => {
+  assert.equal(STANDARD_QUALITAET, 'gruendlich');
+  assert.deepEqual(modellKette({ qualitaet: 'schnell' }), [
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+  ]);
   assert.deepEqual(modellKette({ qualitaet: 'gruendlich' }), [
     'gemini-3.8-flash',
     'gemini-4-hydrogen',
     'gemini-3.6-flash',
     'gemini-3.5-flash-lite',
   ]);
+  assert.deepEqual(modellKette(), modellKette({ qualitaet: 'gruendlich' }));
 });
 
 test('GEMINI_MODEL gilt nur fuer schnell, bekannte Aliasse fallen weg', () => {
   process.env.GEMINI_MODEL = 'gemini-3.7-flash';
-  assert.deepEqual(modellKette(), ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  const schnell = { qualitaet: 'schnell' };
+  assert.deepEqual(modellKette(schnell), ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  process.env.GEMINI_MODEL = 'gemini-3.6-flash';
   assert.equal(modellKette({ qualitaet: 'gruendlich' })[0], 'gemini-3.8-flash');
+  assert.equal(modellKette()[0], 'gemini-3.8-flash');
+  process.env.GEMINI_MODEL = 'gemini-3.7-flash';
   process.env.GEMINI_MODEL_FALLBACKS = 'gemini-3.8-flash, gemini-3.7-flash, gemini-3.6-flash, gemini-3.5-flash';
-  assert.deepEqual(modellKette(), ['gemini-3.8-flash', 'gemini-3.6-flash']);
+  assert.deepEqual(modellKette(schnell), ['gemini-3.8-flash', 'gemini-3.6-flash']);
 });
 
 test('GEMINI_MODEL_FALLBACKS=none schaltet das Ausweichen ab', () => {
   process.env.GEMINI_MODEL_FALLBACKS = 'none';
-  assert.deepEqual(modellKette(), ['gemini-3.6-flash']);
+  assert.deepEqual(modellKette(), ['gemini-3.8-flash']);
+  assert.deepEqual(modellKette({ qualitaet: 'schnell' }), ['gemini-3.6-flash']);
 });
 
 test('erstes Modell antwortet: Text, Tokens, keine Ausweichliste, store aus, Regeln mitgeschickt', async () => {
@@ -154,7 +167,7 @@ test('403 bei gueltigem Key: einmal wiederholen, dann ausweichen', async () => {
 });
 
 test('403 bei jedem Modell mit gueltigem Key: Meldung zum Video, je Quelle', async () => {
-  const alle = Object.fromEntries(KETTEN.schnell.map((m) => [m, [fehlerAntwort(403, 'The caller does not have permission')]]));
+  const alle = Object.fromEntries(STANDARD.map((m) => [m, [fehlerAntwort(403, 'The caller does not have permission')]]));
   await mitServer(alle, async (server) => {
     await assert.rejects(frage(server), (f) => f.code === 'video_nicht_abrufbar' && /YouTube-Video/.test(f.message));
   });
@@ -210,7 +223,7 @@ test('Status ungleich completed wird durchgereicht', async () => {
 });
 
 test('alle ueberlastet: drei Runden, dann Meldung mit allen Modellen', async () => {
-  const alle = Object.fromEntries(KETTEN.schnell.map((m) => [m, [fehlerAntwort(503, 'overloaded')]]));
+  const alle = Object.fromEntries(STANDARD.map((m) => [m, [fehlerAntwort(503, 'overloaded')]]));
   await mitServer(alle, async (server) => {
     await assert.rejects(frage(server), (f) => f.code === 'kette_erschoepft' && /3 Runden/.test(f.message) && f.message.includes(M4));
     assert.equal(server.gefragteModelle().length, 12);

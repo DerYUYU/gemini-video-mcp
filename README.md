@@ -50,25 +50,31 @@ server therefore uses `interactions` throughout. The `processing` field that
 selects the mode does not exist on `generateContent` at all; sending it there
 returns `400 INVALID_ARGUMENT: Unknown name "processing"`.
 
-Current measurements, 5 December 2026, quality `schnell` (at the time with
-`thinking_level: low`), prompt asking for a short summary plus 6 to 8
-timestamped observations (who, what is said or sung, places, clothing,
-objects). The last row uses the current setting (`medium`) and no prompt, that
-is the full default analysis. Full details and the measuring script are in
+Measurements from 5 December 2026. The first six rows used a prompt asking for
+a short summary plus 6 to 8 timestamped observations (who, what is said or
+sung, places, clothing, objects), the last two no prompt, that is the full
+default analysis. "Thinking" is the `thinking_level` sent with the request;
+the current settings are `high` for `gruendlich` (default) and `medium` for
+`schnell`. Full details and the measuring script are in
 [docs/messungen.md](docs/messungen.md).
 
-| Video | Length | Mode | Model | Tokens | Time |
-|---|---|---|---|---|---|
-| Me at the zoo | 0:19 | agentic | gemini-3.6-flash | 3,428 | 17 s |
-| Me at the zoo | 0:19 | static, `low` | gemini-3.6-flash | 2,299 | 5 s |
-| Never Gonna Give You Up | 3:33 | agentic | gemini-3.6-flash | 4,413 | 16 s |
-| Never Gonna Give You Up | 3:33 | agentic | gemini-3.8-flash | 9,831 | 19 s |
-| Gangnam Style | 4:12 | agentic | gemini-3.6-flash | 8,084 | 44 s |
-| Gangnam Style | 4:12 | agentic | gemini-3.8-flash | 11,060 | 21 s |
-| TED talk (`arj7oStGLkU`) | 14 min | agentic | gemini-3.6-flash | 23,973 | 45 s |
+| Video | Length | Mode | Model | Thinking | Tokens | Time |
+|---|---|---|---|---|---|---|
+| Me at the zoo | 0:19 | agentic | gemini-3.6-flash | `low` | 3,428 | 17 s |
+| Me at the zoo | 0:19 | static, `low` | gemini-3.6-flash | `low` | 2,299 | 5 s |
+| Never Gonna Give You Up | 3:33 | agentic | gemini-3.6-flash | `low` | 4,413 | 16 s |
+| Never Gonna Give You Up | 3:33 | agentic | gemini-3.8-flash | `low` | 9,831 | 19 s |
+| Gangnam Style | 4:12 | agentic | gemini-3.6-flash | `low` | 8,084 | 44 s |
+| Gangnam Style | 4:12 | agentic | gemini-3.8-flash | `low` | 11,060 | 21 s |
+| TED talk (`arj7oStGLkU`) | 14 min | agentic | gemini-3.6-flash | `medium` (`schnell`) | 23,973 | 45 s |
+| TED talk (`arj7oStGLkU`) | 14 min | agentic | gemini-3.8-flash | `high` (`gruendlich`) | 123,676 | 74 s |
 
-In agentic mode the cost barely grows with the length of the video. Static mode
-pays for every second: about 5,800 tokens for one minute at `low`, about 2,850
+In agentic mode the model decides how much of the video it looks at.
+`gemini-3.6-flash` looks briefly, so its cost grows slowly with the length.
+`gemini-3.8-flash` looks much more closely: on the 14-minute talk 107,000 of
+its 124,000 tokens were video. That is the price of the default `gruendlich`,
+and the reason its timestamps are more reliable. Static mode pays for every
+second: about 5,800 tokens for one minute at `low`, about 2,850
 at a quarter of the frame rate (`fps: 0.25`). An earlier measurement on a
 2-minute range gave 11,293 tokens at `low` and 35,922 at `high`, and `low`
 already read the on-screen detail the question was about; high resolution is therefore a deliberate choice (`detail: "hoch"`),
@@ -258,6 +264,7 @@ und fressen Heu. [...]
 The fixed line before the model's text marks everything after it as video
 content, so text spoken or shown in a video is not read as an instruction. See
 [Response language](#response-language) for why the labels are German.
+The example was recorded while `schnell` was still the default.
 
 ## Tool reference: `analyze_video`
 
@@ -269,7 +276,7 @@ content, so text spoken or shown in a video is not read as an instruction. See
 | `start` | string \| number | no | | Start of a range: `"12:30"`, `"1:02:30"`, `"1m30s"`, `"750s"`, or seconds as a number (`750`). |
 | `end` | string \| number | no | | End of the range, same formats. |
 | `detail` | `normal` \| `mittel` \| `hoch` | no | `normal` | Resolution `low`, `medium` or `high`. `mittel` and `hoch` force the static mode and need a range of at most 5 minutes. Measured: `medium` currently costs the same as `low` for video and gives the same answer; `high` roughly triples the tokens. |
-| `qualitaet` | `schnell` \| `gruendlich` | no | `schnell` | Which model chain to use, see [Model fallback chain](#model-fallback-chain). `gruendlich` also lets the model think more. |
+| `qualitaet` | `gruendlich` \| `schnell` | no | `gruendlich` | Which model chain and thinking level to use, see [Model fallback chain](#model-fallback-chain). `gruendlich` looks at the video more closely and gets timestamps right, but takes longer and uses more tokens. `schnell` is enough for an overview or a question about content. |
 | `fps` | number | no | 1 | Frames per second, static mode only, up to 24. Lower values save tokens on talks, higher values help with fast motion. |
 | `fuer_folgefragen` | boolean | no | `false` | Store question and answer at Google so that a follow-up is possible. The header then shows the interaction ID. |
 | `folgefrage_zu` | string | no | | Interaction ID from an earlier answer. Only `prompt` is sent; `mode`, `start`, `end`, `detail` and `fps` are rejected because they belong to the first question. |
@@ -474,11 +481,11 @@ instead of surfacing an error. There are two chains, chosen with `qualitaet`:
 
 | `qualitaet` | Chain |
 |---|---|
-| `schnell` (default) | `gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite` |
-| `gruendlich` | `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` |
+| `gruendlich` (default) | `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` |
+| `schnell` | `gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite` |
 
-`schnell` asks the model for medium thinking (`thinking_level: medium`),
-`gruendlich` for `high`. `low` was tried and dropped: on a 14-minute talk
+`gruendlich` asks the model for `thinking_level: high`, `schnell` for
+`medium`. `low` was tried and dropped: on a 14-minute talk
 `gemini-3.6-flash` then answered from title and description alone, with 35
 timestamps but without looking at a single frame.
 
@@ -492,8 +499,9 @@ knowledge.
 In a blind comparison on three videos both
 first models described scenes, people and clothing equally well, but
 `gemini-3.8-flash` placed song lines and timestamps correctly where
-`gemini-3.6-flash` was off on one music video. For exact timestamps use
-`gruendlich` or a range.
+`gemini-3.6-flash` was off on one music video. That is why `gruendlich` is the
+default: answers take longer, but are right more often. `schnell` remains
+available for an overview or a quick question about content.
 
 **Aliases.** `gemini-3.7-flash` is served by Google as `gemini-3.8-flash`, and
 `gemini-3.5-flash` as `gemini-3.6-flash`. Asking an alias after its target has
@@ -531,7 +539,8 @@ Rules:
 - **One upload is enough.** For Instagram and local files the fallback reuses
   the same uploaded file.
 
-`GEMINI_MODEL` sets the first model of the `schnell` chain. Set
+`GEMINI_MODEL` sets the first model of the `schnell` chain; the default chain
+`gruendlich` always starts with `gemini-3.8-flash`. Set
 `GEMINI_MODEL_FALLBACKS` to a comma-separated list to replace the models tried
 after the first one, or to `none` to switch the fallback off.
 

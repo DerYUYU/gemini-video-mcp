@@ -2,11 +2,12 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { analyseVideo, formatiere, INHALTSZEILE } from '../src/analyze.js';
-import { KETTEN, vergissAliasse, hebeSperrenAuf } from '../src/gemini.js';
+import { KETTEN, STANDARD_QUALITAET, vergissAliasse, hebeSperrenAuf } from '../src/gemini.js';
 import { SYSTEM_ANWEISUNG } from '../src/prompt.js';
 import { starteTestserver, okAntwort, fehlerAntwort, KURZE_PAUSEN } from './hilfe/testserver.js';
 
-const [M1, M2, , LITE] = KETTEN.schnell;
+const STANDARD = KETTEN[STANDARD_QUALITAET];
+const [M1, M2, , LITE] = STANDARD;
 const URL = 'https://youtu.be/jNQXAC9IVRw';
 
 beforeEach(() => {
@@ -32,7 +33,7 @@ async function analysiere(modelle, args = {}) {
 test('Kopf: Titel, Modell, aufgeschluesselte Tokens, Dauer, feste Inhaltszeile', async () => {
   const { text, server } = await analysiere({ [M1]: [okAntwort(M1, 'Ein Mann vor Elefanten.')] });
   assert.match(text, /\*\*Titel:\*\* Me at the zoo/);
-  assert.match(text, new RegExp(`\\*\\*Modell:\\*\\* ${M1}, Qualitaet schnell`));
+  assert.match(text, new RegExp(`\\*\\*Modell:\\*\\* ${M1}, Qualitaet gruendlich`));
   assert.match(text, /1\.234 Tokens \(Eingabe 1\.000, Denken 100, Werkzeug 84, Ausgabe 50\)/);
   assert.match(text, /\*\*Dauer:\*\* \d+ s/);
   assert.ok(text.indexOf(INHALTSZEILE) < text.indexOf('Ein Mann vor Elefanten.'));
@@ -57,7 +58,7 @@ test('Ausweichen nennt das angefragte Modell und den Grund', async () => {
 });
 
 test('Warnung oben, wenn das Lite-Modell antwortet', async () => {
-  const modelle = Object.fromEntries(KETTEN.schnell.slice(0, 3).map((m) => [m, [fehlerAntwort(404, `models/${m} not found`)]]));
+  const modelle = Object.fromEntries(STANDARD.slice(0, 3).map((m) => [m, [fehlerAntwort(404, `models/${m} not found`)]]));
   modelle[LITE] = [okAntwort(LITE)];
   const { text } = await analysiere(modelle);
   assert.ok(text.startsWith('> **Warnung:** Geantwortet hat das kleine Modell'));

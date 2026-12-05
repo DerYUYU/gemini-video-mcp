@@ -12,8 +12,11 @@
  *      "args": { "url": "https://youtu.be/jNQXAC9IVRw", "prompt": "..." } }]
  *
  * "modell" erzwingt genau dieses Modell ohne Ausweichen (GEMINI_MODEL und
- * GEMINI_MODEL_FALLBACKS=none fuer den Serverprozess). Ohne "modell" gilt die
- * Kette der gewaehlten qualitaet. Den API-Key liest der Server selbst aus
+ * GEMINI_MODEL_FALLBACKS=none fuer den Serverprozess). Weil GEMINI_MODEL nur
+ * fuer die Kette "schnell" gilt, braucht ein beliebiges Modell
+ * "args.qualitaet": "schnell"; sonst nur das erste Modell der Qualitaet
+ * (ohne Angabe "gruendlich"). Ohne "modell" gilt die Kette der gewaehlten
+ * qualitaet. Den API-Key liest der Server selbst aus
  * seiner Konfiguration, dieses Skript sieht ihn nicht. Jeder Fall ist ein
  * echter Gemini-Aufruf und zaehlt gegen das Tageskontingent.
  */
@@ -25,6 +28,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { KETTEN, STANDARD_QUALITAET } from '../src/gemini.js';
+
 const WURZEL = join(dirname(fileURLToPath(import.meta.url)), '..');
 const [faelleDatei, ausgabe = 'messungen.jsonl'] = process.argv.slice(2);
 if (!faelleDatei) {
@@ -35,6 +40,16 @@ if (!faelleDatei) {
 const faelle = JSON.parse(readFileSync(resolve(faelleDatei), 'utf8'));
 
 for (const fall of faelle) {
+  // GEMINI_MODEL setzt nur das erste Modell der Kette "schnell". Bei jeder
+  // anderen Qualitaet waere ein abweichendes "modell" still wirkungslos.
+  const qualitaet = fall.args?.qualitaet ?? STANDARD_QUALITAET;
+  if (fall.modell && qualitaet !== 'schnell' && fall.modell !== KETTEN[qualitaet]?.[0]) {
+    process.stderr.write(
+      `${fall.name}: "modell" ${fall.modell} geht nur mit qualitaet "schnell" oder als erstes Modell ` +
+        `von "${qualitaet}" (${KETTEN[qualitaet]?.[0]}). Fall uebersprungen.\n`,
+    );
+    continue;
+  }
   const env = { ...process.env };
   // Leere Werte ueberschreiben, was der Server sonst aus seiner Konfiguration laedt.
   env.GEMINI_MODEL = fall.modell ?? '';

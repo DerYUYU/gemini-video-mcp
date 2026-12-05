@@ -5,11 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { analyseVideo, formatiere, fuerKurzclip, KURZCLIP_MAX_S } from '../src/analyze.js';
-import { KETTEN, klassifiziere, leseAntworttext, vergissAliasse, hebeSperrenAuf, QUALITAETS_EINSTELLUNG } from '../src/gemini.js';
+import { KETTEN, STANDARD_QUALITAET, klassifiziere, leseAntworttext, vergissAliasse, hebeSperrenAuf, QUALITAETS_EINSTELLUNG } from '../src/gemini.js';
 import { ladeInstagramVideo, entferneVerzeichnis } from '../src/ytdlp.js';
 import { starteTestserver, okAntwort, fehlerAntwort, KURZE_PAUSEN } from './hilfe/testserver.js';
 
-const [M1, M2] = KETTEN.schnell;
+const [M1, M2] = KETTEN[STANDARD_QUALITAET];
 const URL = 'https://youtu.be/jNQXAC9IVRw';
 const ordner = await mkdtemp(join(tmpdir(), 'etappe4-test-'));
 
@@ -37,12 +37,15 @@ async function frage(args, { modelle = { [M1]: [okAntwort(M1)] }, dateien } = {}
   }
 }
 
-test('qualitaet steuert thinking_level und max_output_tokens', async () => {
-  const schnell = await frage({ prompt: 'x' });
+test('qualitaet steuert thinking_level und max_output_tokens, ohne Angabe gruendlich', async () => {
+  const standard = await frage({ prompt: 'x' });
+  assert.deepEqual(standard.bodies[0].generation_config, QUALITAETS_EINSTELLUNG.gruendlich);
+  assert.equal(standard.bodies[0].generation_config.thinking_level, 'high');
+  assert.match(standard.text, /Qualitaet gruendlich/);
+  const [S1] = KETTEN.schnell;
+  const schnell = await frage({ prompt: 'x', qualitaet: 'schnell' }, { modelle: { [S1]: [okAntwort(S1)] } });
   assert.deepEqual(schnell.bodies[0].generation_config, QUALITAETS_EINSTELLUNG.schnell);
-  const [G1] = KETTEN.gruendlich;
-  const gruendlich = await frage({ prompt: 'x', qualitaet: 'gruendlich' }, { modelle: { [G1]: [okAntwort(G1)] } });
-  assert.equal(gruendlich.bodies[0].generation_config.thinking_level, 'high');
+  assert.equal(schnell.bodies[0].generation_config.thinking_level, 'medium');
 });
 
 test('ohne fuer_folgefragen wird nichts gespeichert und keine Interaktion genannt', async () => {
@@ -169,8 +172,9 @@ const MIT_VIDEO = {
 };
 
 test('agentic ohne Video-Tokens: einmal dasselbe Modell mit Pflicht zum Ansehen und high', async () => {
-  const modelle = { [M1]: [okAntwort(M1, 'aus dem Titel', OHNE_VIDEO), okAntwort(M1, 'angesehen', MIT_VIDEO)] };
-  const { bodies, text, ergebnis } = await frage({ prompt: 'Worum geht es?' }, { modelle });
+  const [S1] = KETTEN.schnell;
+  const modelle = { [S1]: [okAntwort(S1, 'aus dem Titel', OHNE_VIDEO), okAntwort(S1, 'angesehen', MIT_VIDEO)] };
+  const { bodies, text, ergebnis } = await frage({ prompt: 'Worum geht es?', qualitaet: 'schnell' }, { modelle });
   assert.equal(bodies.length, 2);
   assert.equal(bodies[0].generation_config.thinking_level, 'medium');
   assert.equal(bodies[1].generation_config.thinking_level, 'high');

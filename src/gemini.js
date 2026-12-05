@@ -18,9 +18,9 @@ export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * Ausweichketten je Qualitaetsstufe (Stand 05.12.2026, gemessen im kostenlosen
- * Tarif). "schnell" beginnt mit 3.6-flash: fuer ein 14-Minuten-Video 36 s statt
- * 150 s bei 3.8-flash, bei aehnlicher Gliederung. "gruendlich" nimmt 3.8-flash
- * zuerst. Das Lite-Modell steht immer am Ende, weil es Einzelheiten im Bild
+ * Tarif). "gruendlich" (Standard) nimmt 3.8-flash zuerst: es sieht sich lange
+ * Videos genauer an und trifft die Zeitstempel. "schnell" beginnt mit
+ * 3.6-flash: fuer ein 14-Minuten-Video 45 s statt 74 s, aber ungenauer. Das Lite-Modell steht immer am Ende, weil es Einzelheiten im Bild
  * erfindet; antwortet es, steht eine Warnung oben in der Antwort.
  */
 export const KETTEN = Object.freeze({
@@ -28,6 +28,12 @@ export const KETTEN = Object.freeze({
   gruendlich: Object.freeze(['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']),
 });
 export const QUALITAETEN = Object.freeze(Object.keys(KETTEN));
+
+/**
+ * Qualitaet ohne Angabe. Yilcay, 05.12.2026: "Hauptsache er funktioniert. Die
+ * Dauer ist egal." Deshalb gruendlich, schnell bleibt waehlbar.
+ */
+export const STANDARD_QUALITAET = 'gruendlich';
 
 /**
  * generation_config je Qualitaet. Gemessen in docs/messungen.md: "low" sah
@@ -241,7 +247,7 @@ export async function frageVideo(p) {
   // Agentic ohne einen einzigen Video-Token: das Modell hat nur Titel oder
   // Beschreibung gelesen. Einmal dasselbe Modell mit mehr Denken und der
   // ausdruecklichen Pflicht zum Ansehen fragen.
-  const qualitaet = p.qualitaet ?? 'schnell';
+  const qualitaet = p.qualitaet ?? STANDARD_QUALITAET;
   const einstellung = { ...(p.einstellung ?? QUALITAETS_EINSTELLUNG[qualitaet]), thinking_level: 'high' };
   const gesamtMs = (p.gesamtMs ?? DEFAULT_GESAMT_MS) - (Date.now() - beginn);
   const nachgeholt = { ersteTokens: erst.tokens, ersteSekunden: erst.sekunden, modell: erst.modellAngefragt };
@@ -284,7 +290,7 @@ async function frageKette({
   resolution,
   mimeTyp,
   systemAnweisung,
-  qualitaet = 'schnell',
+  qualitaet = STANDARD_QUALITAET,
   modell,
   einstellung = QUALITAETS_EINSTELLUNG[qualitaet],
   speichern = false,
@@ -564,8 +570,8 @@ function ergebnis({ antwort, text, modellName, sekunden, zustand, runde, gespeic
  * @param {{qualitaet?: string, modell?: string}} [opt]
  * @returns {string[]}
  */
-export function modellKette({ qualitaet = 'schnell', modell } = {}) {
-  const basis = KETTEN[qualitaet] ?? KETTEN.schnell;
+export function modellKette({ qualitaet = STANDARD_QUALITAET, modell } = {}) {
+  const basis = KETTEN[qualitaet] ?? KETTEN[STANDARD_QUALITAET];
   const ausEnv = process.env.GEMINI_MODEL?.trim();
   const start = modell || (qualitaet === 'schnell' && ausEnv) || basis[0];
 

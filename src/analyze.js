@@ -7,7 +7,16 @@
 import { erkenneQuelle, loeseInstagramShareAuf, pruefeInstagramUrl } from './quelle.js';
 import { parseZeit, alsOffset, alsZeitcode } from './time.js';
 import { DEFAULT_PROMPT, SYSTEM_ANWEISUNG, mitZeitrahmen } from './prompt.js';
-import { frageVideo, holeClient, videoTokens, DEFAULT_TIMEOUT_MS, DEFAULT_GESAMT_MS, QUALITAETEN, FehlerGemini } from './gemini.js';
+import {
+  frageVideo,
+  holeClient,
+  videoTokens,
+  DEFAULT_TIMEOUT_MS,
+  DEFAULT_GESAMT_MS,
+  QUALITAETEN,
+  STANDARD_QUALITAET,
+  FehlerGemini,
+} from './gemini.js';
 import { ladeInstagramVideo, entferneVerzeichnis } from './ytdlp.js';
 import { ladeHoch, loescheDatei, loescheAlteKopien, dateienMitPraefix, dauerAusMetadaten, INSTAGRAM_PRAEFIX } from './files.js';
 import { stelleBereit } from './lokal.js';
@@ -90,7 +99,7 @@ export async function analyseVideo(
   if (!DETAILSTUFEN.includes(detail)) {
     throw new FehlerEingabe(`Unbekanntes detail "${detail}". Erlaubt: ${DETAILSTUFEN.join(', ')}.`);
   }
-  const qualitaet = args.qualitaet ?? 'schnell';
+  const qualitaet = args.qualitaet ?? STANDARD_QUALITAET;
   if (!QUALITAETEN.includes(qualitaet)) {
     throw new FehlerEingabe(`Unbekannte qualitaet "${qualitaet}". Erlaubt: ${QUALITAETEN.join(', ')}.`);
   }

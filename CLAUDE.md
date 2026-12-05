@@ -84,7 +84,8 @@ existiert auf `generateContent` gar nicht und quittiert dort mit
   60 Sekunden (`KURZCLIP_MAX_S`, Dauer von yt-dlp bzw. aus den Metadaten der
   Files API), sonst agentic. `detail: "mittel"` und `"hoch"` sind immer eine
   bewusste Entscheidung.
-- `qualitaet` waehlt die Modellkette und `thinking_level`. `GEMINI_MODEL` gilt
+- `qualitaet` waehlt die Modellkette und `thinking_level`, Standard ist
+  `gruendlich` (Yilcay, 05.12.2026: Zuverlaessigkeit vor Dauer). `GEMINI_MODEL` gilt
   nur fuer die Kette `schnell`, `GEMINI_MODEL_FALLBACKS=none` schaltet das
   Ausweichen ab.
 - Gespeichert (`store: true`) wird nur mit `fuer_folgefragen: true` und bei

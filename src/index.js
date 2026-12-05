@@ -41,9 +41,11 @@ const server = new McpServer(
       'Analysiert oeffentliche Videos von YouTube und Instagram sowie eigene Videodateien per lokalem ' +
       'Pfad mit Google Gemini. Tonspur und Bild ' +
       'werden gemeinsam ausgewertet, ein separates Transkript ist nicht noetig. Fuer ganze Videos den ' +
-      'Default-Modus "auto" nutzen: er nimmt agentic, das ein ganzes Video je nach Laenge fuer etwa ' +
-      '3.000 bis 11.000 Tokens ansieht (gemessen 12/2026), waehrend static jede Videosekunde mit etwa ' +
-      '100 Tokens bezahlt. Eigene Videodateien gehen per vollstaendigem lokalem Pfad (z. B. ' +
+      'Default-Modus "auto" nutzen: er nimmt agentic, Gemini sucht sich die Stellen selbst. Standard ' +
+      'ist qualitaet "gruendlich" (gemini-3.8-flash, sieht genau hin, trifft die Zeitstempel). ' +
+      'Gemessen 12/2026: etwa 3.000 Tokens fuer 20 s, 10.000 fuer 4 Minuten, 124.000 in gut einer ' +
+      'Minute fuer ein 14-Minuten-Video. "schnell" braucht dort etwa 24.000 Tokens und 45 s, ist ' +
+      'aber ungenauer. Eigene Videodateien gehen per vollstaendigem lokalem Pfad (z. B. ' +
       'C:\\Videos\\vortrag.mp4). Sie werden einmal hochgeladen und bleiben 48 Stunden fuer ' +
       'Folgefragen liegen. Ablauf fuer lange Videos: erst manage_local_video mit action "upload", ' +
       'dann analyze_video ohne start/end fuer die Uebersicht mit Kapiteln, dann Kapitel fuer Kapitel ' +
@@ -89,8 +91,8 @@ server.registerTool(
         .enum(MODI)
         .optional()
         .describe(
-          '"agentic": Gemini sieht sich die relevanten Stellen selbst an, ein ganzes Video kostet ' +
-            'gemessen etwa 3.000 bis 11.000 Tokens, kaum abhaengig von der Laenge. "static": Bild fuer ' +
+          '"agentic": Gemini sieht sich die relevanten Stellen selbst an, die Kosten haengen von ' +
+            'Laenge und qualitaet ab (siehe dort). "static": Bild fuer ' +
             'Bild, etwa 100 Tokens pro Videosekunde, exakte Zeit-Offsets und feinere Aufloesung moeglich. ' +
             '"auto" (Default): static bei Ausschnitten bis 5 Minuten und bei ganzen Instagram-Videos ' +
             'oder lokalen Dateien bis 60 Sekunden, sonst agentic.',
@@ -117,9 +119,11 @@ server.registerTool(
         .enum(QUALITAETEN)
         .optional()
         .describe(
-          '"schnell" (Default) beginnt mit gemini-3.6-flash, "gruendlich" mit gemini-3.8-flash ' +
-            '(langsamer, bei langen Videos mehrere Minuten). Bei Ueberlastung oder erschoepftem ' +
-            'Kontingent wird automatisch auf das naechste Modell ausgewichen.',
+          '"gruendlich" (Default) beginnt mit gemini-3.8-flash und denkt mehr: sieht lange Videos ' +
+            'genauer an und trifft Zeitstempel und Liedzeilen, braucht aber mehr Zeit und Tokens ' +
+            '(14-Minuten-Video: 124.000 Tokens, 74 s). "schnell" beginnt mit gemini-3.6-flash ' +
+            '(dort 24.000 Tokens, 45 s), reicht fuer Ueberblick und Inhaltsfragen. Bei Ueberlastung ' +
+            'oder erschoepftem Kontingent wird automatisch auf das naechste Modell ausgewichen.',
         ),
       fps: z
         .number()

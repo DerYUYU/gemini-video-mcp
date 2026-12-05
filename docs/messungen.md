@@ -112,6 +112,7 @@ Messung des Orchestrators und Gegenmessung, Video `arj7oStGLkU` (TED-Talk,
 | Standard des Modells (Stand vor Etappe 4) | 33.235 | mit Video | | |
 | `low` | 3.816 | nur Text 417, **kein Video** | | 20 s |
 | `medium` | 23.973 | Video 11.616, Text 2.016 | 7.379 | 45 s |
+| 3.8-flash, `high` (`gruendlich`, Messung des Orchestrators) | 123.676 | Video rund 107.000 | | 74 s |
 
 Mit `low` hat das Modell das Video gar nicht angesehen und trotzdem
 35 Zeitstempel geliefert, aus Titel und Beschreibung. Bei den kurzen Videos
