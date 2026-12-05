@@ -58,8 +58,16 @@ siehe Blindvergleich.
 | Me at the zoo | ganz (0:19) | 3.6-flash | 1 | 2.299 | 1.676 | 0 | 457 | 5 s |
 | Never Gonna Give You Up | 1:00 bis 2:00 | 3.6-flash | 1 | 5.842 | 5.461 | 0 | 172 | 3 s |
 | Never Gonna Give You Up | 1:00 bis 2:00 | 3.6-flash | 0,25 | 2.852 | 2.491 | 0 | 152 | 3 s |
+| Never Gonna Give You Up, `detail: "mittel"` | 1:00 bis 2:00 | 3.6-flash | 1 | 5.838 | 5.461 | 0 | 168 | 5 s |
 
-Prompts: Beobachtungen beim Zoo-Clip, Refrain beim Ausschnitt. Auflösung `low`.
+Prompts: Beobachtungen beim Zoo-Clip, Refrain beim Ausschnitt. Auflösung `low`,
+außer in der letzten Zeile (`medium`).
+
+- **Auflösung medium (Punkt 40):** Bei Video kostet `medium` genau so viel
+  wie `low` (5.461 Video-Tokens für eine Minute) und liefert dieselbe Antwort.
+  `detail: "mittel"` bringt derzeit also nichts. `high` kostete in einer
+  früheren Messung am selben Ausschnittstyp etwa das Dreifache von `low`
+  (35.922 statt 11.293 Tokens für 2 Minuten).
 
 - **Kurzclip (Punkt 27):** Für 19 s kostet static weniger als agentic
   (2.299 statt 3.428 Tokens) und antwortet dreimal so schnell (5 s statt

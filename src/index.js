@@ -102,8 +102,9 @@ server.registerTool(
         .enum(DETAILSTUFEN)
         .optional()
         .describe(
-          '"normal" (Default, Aufloesung low, ~100 Tokens pro Videosekunde), "mittel" (medium) oder ' +
-            '"hoch" (high, ~300 Tokens pro Videosekunde). "mittel" und "hoch" erzwingen den statischen ' +
+          '"normal" (Default, Aufloesung low, ~100 Tokens pro Videosekunde), "mittel" (medium, bei ' +
+            'Video derzeit gemessen gleich teuer und gleich gut wie normal) oder "hoch" (high, ~300 ' +
+            'Tokens pro Videosekunde). "mittel" und "hoch" erzwingen den statischen ' +
             'Modus und gehen nur mit "start" und "end" und hoechstens 5 Minuten Ausschnitt. Erst ' +
             'setzen, wenn bei "normal" Bildschirmtexte, Code oder feine Bilddetails fehlen.',
         ),
