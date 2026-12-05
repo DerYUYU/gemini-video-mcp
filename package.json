@@ -1,7 +1,8 @@
 {
   "name": "gemini-video-mcp",
-  "version": "0.1.0",
-  "description": "MCP-Server zur Analyse von YouTube-Videos ueber die Google Gemini API",
+  "version": "0.2.0",
+  "description": "MCP server that analyzes public YouTube and Instagram videos and local video files with the Google Gemini API",
+  "license": "MIT",
   "type": "module",
   "private": true,
   "bin": {

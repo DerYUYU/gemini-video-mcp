@@ -12,6 +12,7 @@
 
 import { setTimeout as warte } from 'node:timers/promises';
 import { GoogleGenAI } from '@google/genai';
+import { kurz } from './hilfen.js';
 
 export const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -513,9 +514,9 @@ export function aliasZiel(modell) {
   return erkannteAliasse.get(modell) ?? BEKANNTE_ALIASSE[modell] ?? modell;
 }
 
-/** Alle bekannten und in diesem Prozess erkannten Aliasse. */
+/** Bekannte und in diesem Prozess erkannte Aliasse, getrennt. */
 export function alleAliasse() {
-  return { ...BEKANNTE_ALIASSE, ...Object.fromEntries(erkannteAliasse) };
+  return { bekannt: { ...BEKANNTE_ALIASSE }, erkannt: Object.fromEntries(erkannteAliasse) };
 }
 
 /**
@@ -916,11 +917,6 @@ function keyFehler(fehler) {
     'key_abgelehnt',
     fehler,
   );
-}
-
-function kurz(text) {
-  const eine = String(text).replace(/\s+/g, ' ').trim();
-  return eine.length > 400 ? `${eine.slice(0, 400)}...` : eine;
 }
 
 function sekundenSeit(beginn) {

@@ -16,9 +16,11 @@
 import { statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { extname, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { holeClient, FehlerGemini } from './gemini.js';
-import { ladeHoch, loescheDatei, warteAufAktiv } from './files.js';
+import { ladeHoch, loescheDatei, warteAufAktiv, dateienMitPraefix, LOKAL_PRAEFIX } from './files.js';
+import { zahlAusUmgebung, bereinigeEingabe } from './hilfen.js';
 
 /**
  * Von Gemini unterstuetzte Videoformate laut
@@ -51,19 +53,58 @@ export const LOKAL_VERARBEITUNG_TIMEOUT_MS = 30 * 60 * 1000;
 /** Eine Datei, die bald verfaellt, wird nicht mehr fuer eine Analyse benutzt. */
 const MIN_RESTLAUFZEIT_MS = 60 * 60 * 1000;
 
-const PRAEFIX = 'lokal-';
-
 /** Laufende Uploads je Anzeigename. Ein zweiter Aufruf haengt sich an, statt neu hochzuladen. */
 const laufend = new Map();
 
 /**
  * Sieht die Eingabe wie ein lokaler Pfad aus? Laufwerksbuchstabe
- * ("C:\..." oder "C:/..."), UNC ("\\server\...") oder absoluter Pfad.
- * URLs wie "https://..." fallen nie darunter.
+ * ("C:\..." oder "C:/..."), UNC ("\\server\..."), absoluter Pfad oder
+ * file://-URL. URLs wie "https://..." fallen nie darunter.
  */
 export function istLokalerPfad(eingabe) {
-  const pfad = ohneAnfuehrungszeichen(eingabe);
-  return /^[A-Za-z]:[\\/]/.test(pfad) || isAbsolute(pfad);
+  const pfad = bereinigeEingabe(eingabe);
+  return /^file:\/\//i.test(pfad) || /^[A-Za-z]:[\\/]/.test(pfad) || isAbsolute(pfad);
+}
+
+/**
+ * Sieht die Eingabe nach einem relativen Dateipfad aus ("video.mp4",
+ * ".\\clips\\a.mov", "Videos/a.mp4")? Dann gibt es eine klare Meldung statt
+ * "keine gueltige URL".
+ */
+export function istRelativerPfad(eingabe) {
+  const pfad = bereinigeEingabe(eingabe);
+  if (!pfad || istLokalerPfad(pfad) || /^[a-z][a-z0-9+.-]*:/i.test(pfad)) return false;
+  // ".\a.mp4", "..\a.mp4", "~/a.mp4" oder ein Backslash irgendwo
+  if (/^\.{1,2}[\\/]|^~[\\/]|\\/.test(pfad)) return true;
+  // "video.mp4", "Videos/vortrag.mov": endet auf eine Videoendung
+  const endung = extname(pfad.split(/[?#]/)[0]).slice(1).toLowerCase();
+  return endung in LOKAL_MIME || endung === 'mkv';
+}
+
+/**
+ * Wandelt die Eingabe in einen absoluten Pfad. Relative Pfade werden
+ * abgelehnt: der Server laeuft in einem Arbeitsverzeichnis, das der Aufrufer
+ * nicht kennt, ein relativer Pfad wuerde dort gesucht.
+ */
+export function absoluterPfad(eingabe) {
+  const roh = bereinigeEingabe(eingabe);
+  if (!roh) throw new FehlerDatei('Es wurde kein Pfad uebergeben.');
+  let pfad = roh;
+  if (/^file:\/\//i.test(roh)) {
+    try {
+      pfad = fileURLToPath(roh);
+    } catch {
+      throw new FehlerDatei(`"${roh}" ist keine gueltige file://-Adresse.`);
+    }
+  }
+  if (!istLokalerPfad(pfad)) {
+    throw new FehlerDatei(
+      `"${roh}" ist ein relativer Pfad. Der Server laeuft in einem eigenen Arbeitsverzeichnis und ` +
+        'wuerde die Datei dort suchen. Bitte den vollstaendigen Pfad angeben, z. B. ' +
+        'C:\\Users\\Name\\Videos\\vortrag.mp4.',
+    );
+  }
+  return resolve(pfad);
 }
 
 /**
@@ -74,7 +115,7 @@ export function istLokalerPfad(eingabe) {
  * @returns {{url: string, id: string, datei: {pfad: string, groesse: number, mtimeMs: number, mimeTyp: string}}}
  */
 export function pruefeLokaleDatei(eingabe) {
-  const pfad = resolve(ohneAnfuehrungszeichen(eingabe));
+  const pfad = absoluterPfad(eingabe);
 
   let info;
   try {
@@ -187,7 +228,7 @@ export function stelleBereit(datei, melde = () => {}, { client } = {}) {
  * @returns {Promise<{geloescht: number, fehlgeschlagen: number, laeuftNoch: boolean}>}
  */
 export async function loescheLokal(eingabe, { client = holeClient() } = {}) {
-  const pfad = resolve(ohneAnfuehrungszeichen(eingabe));
+  const pfad = absoluterPfad(eingabe);
   const vorhanden = await findeHochgeladene(pfad, client);
   let geloescht = 0;
   for (const f of vorhanden) if (await loescheDatei(f.name, client)) geloescht += 1;
@@ -201,7 +242,7 @@ export async function loescheLokal(eingabe, { client = holeClient() } = {}) {
  * @returns {Promise<{pfad: string, laeuftNoch: boolean, kopien: Array<{name: string, zustand: string, ablauf: string|null, aktuell: boolean}>}>}
  */
 export async function zustandLokal(eingabe, { client = holeClient() } = {}) {
-  const pfad = resolve(ohneAnfuehrungszeichen(eingabe));
+  const pfad = absoluterPfad(eingabe);
   let aktuellerName = null;
   try {
     aktuellerName = pruefeLokaleDatei(pfad).id;
@@ -220,20 +261,7 @@ export async function zustandLokal(eingabe, { client = holeClient() } = {}) {
 
 /** Alle Dateien im Projekt, die zu diesem Pfad gehoeren. */
 async function findeHochgeladene(pfad, client) {
-  const praefix = pfadPraefix(pfad);
-  const treffer = [];
-  try {
-    const seiten = await client.files.list({ config: { pageSize: 100 } });
-    for await (const f of seiten) if (f?.displayName?.startsWith(praefix)) treffer.push(f);
-  } catch (fehler) {
-    if (fehler instanceof FehlerGemini) throw fehler;
-    throw new FehlerGemini(
-      `Die Liste der hochgeladenen Dateien liess sich nicht abrufen: ${String(fehler?.message ?? fehler).split('\n')[0]}`,
-      'liste_fehlgeschlagen',
-      fehler,
-    );
-  }
-  return treffer;
+  return [...(await dateienMitPraefix(client, [pfadPraefix(pfad)]))];
 }
 
 function brauchbar(f) {
@@ -260,26 +288,19 @@ function anzeigename(datei) {
 
 function pfadPraefix(pfad) {
   const norm = process.platform === 'win32' ? pfad.toLowerCase() : pfad;
-  return `${PRAEFIX}${hash(norm).slice(0, 16)}-`;
+  return `${LOKAL_PRAEFIX}${hash(norm).slice(0, 16)}-`;
 }
 
 function hash(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/** "Als Pfad kopieren" im Explorer setzt Anfuehrungszeichen, die gehoeren nicht zum Pfad. */
-function ohneAnfuehrungszeichen(eingabe) {
-  return String(eingabe ?? '').trim().replace(/^"(.*)"$/, '$1');
-}
-
 function maxBytes() {
-  const mb = Number(process.env.LOKAL_MAX_MB?.trim());
-  return Number.isFinite(mb) && mb > 0 ? mb * 1_000_000 : LOKAL_MAX_BYTES;
+  return zahlAusUmgebung('LOKAL_MAX_MB', LOKAL_MAX_BYTES / 1_000_000) * 1_000_000;
 }
 
 function verarbeitungTimeout() {
-  const wert = Number(process.env.LOKAL_UPLOAD_TIMEOUT_MS?.trim());
-  return Number.isFinite(wert) && wert > 0 ? wert : LOKAL_VERARBEITUNG_TIMEOUT_MS;
+  return zahlAusUmgebung('LOKAL_UPLOAD_TIMEOUT_MS', LOKAL_VERARBEITUNG_TIMEOUT_MS);
 }
 
 function gb(bytes) {

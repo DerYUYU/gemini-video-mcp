@@ -8,19 +8,22 @@
  * stderr, sonst zerschiesst sie den JSON-RPC-Stream.
  */
 
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 
-import { analyseVideo, formatiere, MODI, DETAILSTUFEN } from './analyze.js';
+import { analyseVideo, formatiere, MODI, DETAILSTUFEN, FehlerEingabe } from './analyze.js';
 import { QUALITAETEN } from './gemini.js';
 import { pruefeLokaleDatei, stelleBereit, loescheLokal, zustandLokal } from './lokal.js';
-import { loescheAlteKopien } from './files.js';
+import { loescheAlteKopien, listeKopien, loescheAlleKopien } from './files.js';
 import { raeumeTempAuf } from './ytdlp.js';
+import { diagnose, formatiereDiagnose } from './diagnose.js';
 
 const HIER = dirname(fileURLToPath(import.meta.url));
 const WURZEL = join(HIER, '..');
@@ -28,6 +31,8 @@ const WURZEL = join(HIER, '..');
 ladeEnv();
 
 const paket = JSON.parse(readFileSync(join(WURZEL, 'package.json'), 'utf8'));
+const stand = await gitStand();
+const VERSION = stand ? `${paket.version}+${stand}` : paket.version;
 
 const server = new McpServer(
   { name: 'gemini-video-mcp', version: paket.version },
@@ -42,7 +47,8 @@ const server = new McpServer(
       'Folgefragen liegen. Ablauf fuer lange Videos: erst manage_local_video mit action "upload", ' +
       'dann analyze_video ohne start/end fuer die Uebersicht mit Kapiteln, dann Kapitel fuer Kapitel ' +
       'mit start und end, zum Schluss manage_local_video mit action "delete". Der Server bearbeitet ' +
-      'hoechstens zwei Gemini-Anfragen gleichzeitig, weitere warten und melden das als Fortschritt.',
+      'hoechstens zwei Gemini-Anfragen gleichzeitig, weitere warten und melden das als Fortschritt. ' +
+      'Bei Problemen mit Modellen, Key oder yt-dlp zuerst video_status mit action "diagnose".',
   },
 );
 
@@ -96,9 +102,10 @@ server.registerTool(
         .enum(DETAILSTUFEN)
         .optional()
         .describe(
-          '"normal" (Default) oder "hoch". "hoch" erzwingt den statischen Modus mit hoher Aufloesung ' +
-            '(~300 statt ~100 Tokens pro Videosekunde) -- sinnvoll fuer Bildschirmtexte, Code oder ' +
-            'feine Bilddetails. Nur mit "start" und "end" und hoechstens 5 Minuten Ausschnitt erlaubt.',
+          '"normal" (Default, Aufloesung low, ~100 Tokens pro Videosekunde), "mittel" (medium) oder ' +
+            '"hoch" (high, ~300 Tokens pro Videosekunde). "mittel" und "hoch" erzwingen den statischen ' +
+            'Modus und gehen nur mit "start" und "end" und hoechstens 5 Minuten Ausschnitt. Erst ' +
+            'setzen, wenn bei "normal" Bildschirmtexte, Code oder feine Bilddetails fehlen.',
         ),
       qualitaet: z
         .enum(QUALITAETEN)
@@ -109,18 +116,64 @@ server.registerTool(
             'Kontingent wird automatisch auf das naechste Modell ausgewichen.',
         ),
     },
-    annotations: { readOnlyHint: true, openWorldHint: true },
+    // Laedt Instagram-Videos und lokale Dateien zu Google hoch, liest also nicht nur.
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   async (args, extra) => {
     const herz = herzschlag(extra);
     try {
       const ergebnis = await analyseVideo(args, { melde: herz.melde, signal: extra?.signal });
-      return { content: [{ type: 'text', text: formatiere(ergebnis) }] };
+      return antwort(formatiere(ergebnis));
     } catch (fehler) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: fehlertext(fehler) }],
-      };
+      return fehlerAntwort('Analyse fehlgeschlagen', fehler);
+    } finally {
+      herz.stop();
+    }
+  },
+);
+
+/** Vorsilbe der Fehlermeldung je Aktion, damit ein gescheiterter Upload nicht "Analyse" heisst. */
+const VORSILBE = {
+  upload: 'Upload fehlgeschlagen',
+  delete: 'Loeschen fehlgeschlagen',
+  delete_all: 'Loeschen fehlgeschlagen',
+  status: 'Statusabfrage fehlgeschlagen',
+  list: 'Liste fehlgeschlagen',
+  diagnose: 'Diagnose fehlgeschlagen',
+};
+
+const PFAD_SCHEMA = z
+  .string()
+  .optional()
+  .describe('Vollstaendiger lokaler Pfad der Videodatei, z. B. C:\\Users\\Name\\Videos\\vortrag.mp4.');
+
+server.registerTool(
+  'manage_local_video',
+  {
+    title: 'Kopien bei Google hochladen oder loeschen',
+    description:
+      'Verwaltet die Kopien, die dieser Server bei der Gemini Files API anlegt. "upload" laedt eine ' +
+      'eigene Videodatei hoch und wartet, bis Gemini sie verarbeitet hat. Das trennt den langen ' +
+      'Upload grosser Dateien von der Analyse, danach antwortet analyze_video mit demselben Pfad ' +
+      'ohne neuen Upload. Eine vorhandene Kopie der unveraenderten Datei wird nicht erneut ' +
+      'hochgeladen. "delete" loescht alle Kopien dieser Datei bei Google, die lokale Datei bleibt ' +
+      'unberuehrt. "delete_all" loescht alle Kopien dieses Servers (lokale Dateien und ' +
+      'Instagram), Dateien anderer Programme bleiben. Ohne Loeschen verfallen Kopien nach 48 ' +
+      'Stunden. Zum Nachsehen ohne Aenderung dient video_status.',
+    inputSchema: {
+      action: z
+        .enum(['upload', 'delete', 'delete_all'])
+        .describe('"upload" und "delete" brauchen "path", "delete_all" nicht.'),
+      path: PFAD_SCHEMA,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ action, path }, extra) => {
+    const herz = herzschlag(extra);
+    try {
+      return antwort(await verwalte(action, path, herz.melde));
+    } catch (fehler) {
+      return fehlerAntwort(VORSILBE[action] ?? 'Fehlgeschlagen', fehler);
     } finally {
       herz.stop();
     }
@@ -128,38 +181,41 @@ server.registerTool(
 );
 
 server.registerTool(
-  'manage_local_video',
+  'video_status',
   {
-    title: 'Lokale Videodatei hochladen, pruefen, loeschen',
+    title: 'Kopien bei Google und Server-Zustand ansehen',
     description:
-      'Verwaltet die Kopie einer eigenen Videodatei bei der Gemini Files API. "upload" laedt die ' +
-      'Datei hoch und wartet, bis Gemini sie verarbeitet hat. Das trennt den langen Upload grosser ' +
-      'Dateien von der Analyse, danach antwortet analyze_video mit demselben Pfad ohne neuen ' +
-      'Upload. Eine vorhandene Kopie der unveraenderten Datei wird nicht erneut hochgeladen. ' +
-      '"status" zeigt, ob und bis wann eine Kopie bei Google liegt. "delete" loescht alle Kopien ' +
-      'dieser Datei bei Google, die lokale Datei bleibt unberuehrt. Ohne Loeschen verfallen Kopien ' +
-      'nach 48 Stunden.',
+      'Nur lesend. "status" zeigt fuer eine eigene Videodatei ("path"), ob und bis wann eine Kopie ' +
+      'bei Google liegt. "list" zeigt alle Kopien dieses Servers bei Google mit Art, Groesse, ' +
+      'Zustand und Ablauf. "diagnose" zeigt Modellketten, Aliasse, gesperrte Modelle, ob der API-Key ' +
+      'gesetzt und gueltig ist (nie seinen Wert) und die yt-dlp-Version; sie fragt bei Google nur ' +
+      'die Modellliste ab und verbraucht kein Analyse-Kontingent.',
     inputSchema: {
-      action: z.enum(['upload', 'status', 'delete']).describe('"upload", "status" oder "delete".'),
-      path: z
-        .string()
-        .describe('Vollstaendiger lokaler Pfad der Videodatei, z. B. C:\\Users\\Name\\Videos\\vortrag.mp4.'),
+      action: z.enum(['status', 'list', 'diagnose']).describe('"status" braucht "path", die anderen nicht.'),
+      path: PFAD_SCHEMA,
     },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    annotations: { readOnlyHint: true, openWorldHint: true },
   },
-  async ({ action, path }, extra) => {
-    const herz = herzschlag(extra);
+  async ({ action, path }) => {
     try {
-      return { content: [{ type: 'text', text: await verwalteLokal(action, path, herz.melde) }] };
+      return antwort(await zeige(action, path));
     } catch (fehler) {
-      return { isError: true, content: [{ type: 'text', text: fehlertext(fehler) }] };
-    } finally {
-      herz.stop();
+      return fehlerAntwort(VORSILBE[action] ?? 'Fehlgeschlagen', fehler);
     }
   },
 );
 
-async function verwalteLokal(action, path, melde) {
+async function verwalte(action, path, melde) {
+  if (action === 'delete_all') {
+    const { geloescht, fehlgeschlagen } = await loescheAlleKopien();
+    return [
+      `${geloescht} Kopie(n) dieses Servers bei Google geloescht.`,
+      fehlgeschlagen ? `${fehlgeschlagen} Kopie(n) liessen sich nicht loeschen, bitte erneut versuchen.` : null,
+    ].filter(Boolean).join('\n');
+  }
+
+  brauchePfad(action, path);
+
   if (action === 'upload') {
     const { url, datei } = pruefeLokaleDatei(path);
     const bereit = await stelleBereit(datei, melde);
@@ -170,15 +226,32 @@ async function verwalteLokal(action, path, melde) {
     ].join('\n');
   }
 
-  if (action === 'delete') {
-    const { geloescht, fehlgeschlagen, laeuftNoch } = await loescheLokal(path);
+  const { geloescht, fehlgeschlagen, laeuftNoch } = await loescheLokal(path);
+  return [
+    `${geloescht} Kopie(n) bei Google geloescht.`,
+    fehlgeschlagen ? `${fehlgeschlagen} Kopie(n) liessen sich nicht loeschen, bitte erneut versuchen.` : null,
+    laeuftNoch ? 'Ein Upload dieser Datei laeuft noch. Nach seinem Ende erneut loeschen.' : null,
+  ].filter(Boolean).join('\n');
+}
+
+async function zeige(action, path) {
+  if (action === 'diagnose') return formatiereDiagnose(await diagnose({ serverVersion: VERSION }));
+
+  if (action === 'list') {
+    const { kopien, andere } = await listeKopien();
+    const zeilen = kopien.map(
+      (k) =>
+        `- ${k.art === 'lokal' ? 'lokale Datei' : 'Instagram'}, ${groesse(k.groesse)}, ${k.zustand}, ` +
+        `bis ${datum(k.ablauf)} (${k.name})`,
+    );
     return [
-      `${geloescht} Kopie(n) bei Google geloescht.`,
-      fehlgeschlagen ? `${fehlgeschlagen} Kopie(n) liessen sich nicht loeschen, bitte erneut versuchen.` : null,
-      laeuftNoch ? 'Ein Upload dieser Datei laeuft noch. Nach seinem Ende erneut loeschen.' : null,
+      kopien.length ? `Kopien dieses Servers bei Google (${kopien.length}):\n${zeilen.join('\n')}` : 'Keine Kopien dieses Servers bei Google.',
+      andere ? `${andere} weitere Datei(en) im Projekt gehoeren nicht zu diesem Server und bleiben unberuehrt.` : null,
+      kopien.length ? 'Lokale Kopien tragen nur einen Hash im Namen, der Pfad verlaesst den Rechner nicht.' : null,
     ].filter(Boolean).join('\n');
   }
 
+  brauchePfad(action, path);
   const { pfad, laeuftNoch, kopien } = await zustandLokal(path);
   const zeilen = kopien.map(
     (k) => `- ${k.zustand}, bis ${datum(k.ablauf)}${k.aktuell ? ', passt zur aktuellen Datei' : ', aeltere Version'}`,
@@ -190,8 +263,30 @@ async function verwalteLokal(action, path, melde) {
   ].filter(Boolean).join('\n');
 }
 
+function brauchePfad(action, path) {
+  if (!path?.trim()) throw new FehlerEingabe(`action "${action}" braucht "path", den vollstaendigen Pfad der Videodatei.`);
+}
+
 function datum(iso) {
   return iso ? new Date(iso).toLocaleString('de-DE') : 'unbekannt';
+}
+
+function groesse(bytes) {
+  if (!bytes) return 'Groesse unbekannt';
+  const [wert, einheit] = bytes < 1e9 ? [bytes / 1e6, 'MB'] : [bytes / 1e9, 'GB'];
+  return `${wert.toLocaleString('de-DE', { maximumFractionDigits: 1 })} ${einheit}`;
+}
+
+function antwort(text) {
+  return { content: [{ type: 'text', text }] };
+}
+
+/** Verstaendliche Fehlermeldung mit Vorsilbe je Werkzeug, niemals ein roher Stacktrace. */
+function fehlerAntwort(vorsilbe, fehler) {
+  const text = fehler?.istNutzerfehler
+    ? `${vorsilbe}: ${fehler.message}`
+    : `${vorsilbe} (unerwarteter Fehler): ${String(fehler?.message ?? fehler ?? 'unbekannter Fehler').split('\n')[0]}`;
+  return { isError: true, content: [{ type: 'text', text }] };
 }
 
 /**
@@ -239,11 +334,18 @@ function ladeEnv() {
   }
 }
 
-/** Baut eine verstaendliche Fehlermeldung -- niemals ein roher Stacktrace. */
-function fehlertext(fehler) {
-  if (fehler?.istNutzerfehler) return `Analyse fehlgeschlagen: ${fehler.message}`;
-  const kurz = String(fehler?.message ?? fehler ?? 'unbekannter Fehler').split('\n')[0];
-  return `Analyse fehlgeschlagen (unerwarteter Fehler): ${kurz}`;
+/** Kurz-Hash des ausgecheckten Stands fuer die Startzeile, null ohne git. */
+async function gitStand() {
+  try {
+    const { stdout } = await promisify(execFile)('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: WURZEL,
+      timeout: 2000,
+      windowsHide: true,
+    });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -260,5 +362,5 @@ async function raeumeBeimStartAuf() {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-process.stderr.write(`gemini-video-mcp ${paket.version} bereit (stdio)\n`);
+process.stderr.write(`gemini-video-mcp ${VERSION} bereit (stdio)\n`);
 void raeumeBeimStartAuf();

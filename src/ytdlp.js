@@ -20,6 +20,8 @@ import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { zahlAusUmgebung } from './hilfen.js';
+
 /** Obergrenze fuer die heruntergeladene Datei. Ein Reel liegt bei 5-30 MB. */
 export const MAX_MB = 250;
 
@@ -30,7 +32,7 @@ export const DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 export const TEMP_PRAEFIX = 'gemini-video-';
 
 /** Ab diesem Alter gilt eine yt-dlp-Version als veraltet. Instagram bricht sie oft. */
-const VERSION_ALT_TAGE = 60;
+export const VERSION_ALT_TAGE = 60;
 
 /** Liefert den yt-dlp-Aufruf: YTDLP_PATH, sonst der Name aus dem PATH. */
 export function ytdlpPfad() {
@@ -49,7 +51,7 @@ export function ytdlpPfad() {
  * @param {AbortSignal} [opt.signal]  Beendet yt-dlp samt Unterprozessen.
  * @returns {Promise<{pfad: string, verzeichnis: string, groesseMb: number, mimeTyp: string}>}
  */
-export async function ladeInstagramVideo(url, { maxMb = maxMbAusUmgebung(), signal } = {}) {
+export async function ladeInstagramVideo(url, { maxMb = zahlAusUmgebung('MAX_VIDEO_MB', MAX_MB), signal } = {}) {
   const verzeichnis = await mkdtemp(join(tmpdir(), TEMP_PRAEFIX));
 
   try {
@@ -138,7 +140,7 @@ async function fuehreDownloadAus(url, verzeichnis, maxMb, signal) {
       '-o', ziel,
       url,
     ],
-    { timeoutMs: downloadTimeoutAusUmgebung(), signal },
+    { timeoutMs: zahlAusUmgebung('YTDLP_TIMEOUT_MS', DOWNLOAD_TIMEOUT_MS), signal },
   );
 
   if (code !== 0) throw await mitVersionshinweis(uebersetzeYtdlpFehler(stderr, url));
@@ -404,7 +406,8 @@ let versionCache = null;
  * Version und Alter von yt-dlp, etwa {version: "2026.09.01", alterTage: 95}.
  * Die Version ist ein Datum. null, wenn yt-dlp fehlt oder nicht antwortet.
  */
-export function ytdlpVersion() {
+export function ytdlpVersion({ neu = false } = {}) {
+  if (neu) versionCache = null;
   versionCache ??= rufeYtdlp(['--version'], { timeoutMs: 15 * 1000 })
     .then(({ code, stdout }) => {
       const version = stdout.trim().split(/\s+/)[0];
@@ -432,16 +435,6 @@ async function mitVersionshinweis(fehler) {
 function kuerze(text) {
   const zeilen = text.split('\n').filter((z) => z.trim()).slice(-3).join(' | ');
   return zeilen.length > 400 ? `${zeilen.slice(0, 400)}...` : zeilen;
-}
-
-function maxMbAusUmgebung() {
-  const wert = Number(process.env.MAX_VIDEO_MB?.trim());
-  return Number.isFinite(wert) && wert > 0 ? wert : MAX_MB;
-}
-
-function downloadTimeoutAusUmgebung() {
-  const wert = Number(process.env.YTDLP_TIMEOUT_MS?.trim());
-  return Number.isFinite(wert) && wert > 0 ? wert : DOWNLOAD_TIMEOUT_MS;
 }
 
 export class FehlerDownload extends Error {

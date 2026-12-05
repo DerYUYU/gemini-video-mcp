@@ -1,14 +1,16 @@
 /** Validierung von YouTube-URLs. Gemini akzeptiert nur oeffentliche Videos. */
 
-const ERLAUBTE_HOSTS = new Set([
-  'youtube.com', 'www.youtube.com', 'm.youtube.com',
-  'music.youtube.com', 'youtu.be', 'www.youtu.be',
+export const YOUTUBE_HOSTS = new Set([
+  'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+  'youtu.be', 'www.youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com',
 ]);
 
 /**
- * Prueft die URL und gibt eine normalisierte watch-URL plus Video-ID zurueck.
+ * Prueft die URL und gibt eine normalisierte watch-URL zurueck. Eine
+ * Zeitmarke (t= oder start=) wird nicht uebernommen, sondern als
+ * `zeitInUrl` gemeldet, damit der Aufrufer darauf hinweisen kann.
  * @param {string} eingabe
- * @returns {{url: string, id: string}}
+ * @returns {{url: string, zeitInUrl: string|null}}
  */
 export function pruefeYoutubeUrl(eingabe) {
   if (typeof eingabe !== 'string' || eingabe.trim() === '') {
@@ -26,9 +28,15 @@ export function pruefeYoutubeUrl(eingabe) {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
     throw new FehlerUrl(`Nicht unterstuetztes Protokoll "${u.protocol}". Erwartet wird http(s).`);
   }
-  if (!ERLAUBTE_HOSTS.has(u.hostname.toLowerCase())) {
+  if (!YOUTUBE_HOSTS.has(u.hostname.toLowerCase())) {
     throw new FehlerUrl(
       `"${u.hostname}" ist kein YouTube-Host. Dieser Server analysiert ausschliesslich oeffentliche YouTube-Videos.`,
+    );
+  }
+  if (/^\/clip\//.test(u.pathname)) {
+    throw new FehlerUrl(
+      'YouTube-Clips haben eine eigene Kennung, aus der sich das Video nicht ablesen laesst. Bitte ' +
+        'die URL des ganzen Videos nehmen und den Ausschnitt mit "start" und "end" angeben.',
     );
   }
 
@@ -39,7 +47,8 @@ export function pruefeYoutubeUrl(eingabe) {
     );
   }
 
-  return { url: `https://www.youtube.com/watch?v=${id}`, id };
+  const zeitInUrl = u.searchParams.get('t') ?? u.searchParams.get('start');
+  return { url: `https://www.youtube.com/watch?v=${id}`, zeitInUrl: zeitInUrl?.trim() || null };
 }
 
 function videoId(u) {

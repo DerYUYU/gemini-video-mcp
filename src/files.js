@@ -7,6 +7,11 @@
 
 import { setTimeout as warte } from 'node:timers/promises';
 import { holeClient, FehlerGemini } from './gemini.js';
+import { kurz, zahlAusUmgebung } from './hilfen.js';
+
+/** Anzeigename-Praefixe der Kopien, die dieser Server anlegt. */
+export const INSTAGRAM_PRAEFIX = 'instagram-';
+export const LOKAL_PRAEFIX = 'lokal-';
 
 /** Wie lange auf den Zustand ACTIVE gewartet wird. */
 export const VERARBEITUNG_TIMEOUT_MS = 5 * 60 * 1000;
@@ -38,7 +43,7 @@ export async function ladeHoch(
   pfad,
   mimeTyp,
   anzeigename,
-  { timeoutMs = verarbeitungTimeout(), client = holeClient(), signal, nachUpload } = {},
+  { timeoutMs = zahlAusUmgebung('UPLOAD_TIMEOUT_MS', VERARBEITUNG_TIMEOUT_MS), client = holeClient(), signal, nachUpload } = {},
 ) {
   let datei;
   try {
@@ -50,7 +55,7 @@ export async function ladeHoch(
     if (signal?.aborted) throw abgebrochen();
     throw new FehlerGemini(
       'Der Upload des Videos zur Gemini Files API ist fehlgeschlagen: ' +
-        `${kurz(fehler)}. Bei grossen Dateien oder wackeliger Verbindung lohnt ein zweiter Versuch.`,
+        `${kurz(fehler, 300)}. Bei grossen Dateien oder wackeliger Verbindung lohnt ein zweiter Versuch.`,
       'upload_fehlgeschlagen',
       fehler,
     );
@@ -92,7 +97,7 @@ export async function ladeHoch(
 export async function warteAufAktiv(
   client,
   datei,
-  timeoutMs = verarbeitungTimeout(),
+  timeoutMs = zahlAusUmgebung('UPLOAD_TIMEOUT_MS', VERARBEITUNG_TIMEOUT_MS),
   { signal, loeschenBeiFehler = true, abstandMs = ABFRAGE_ABSTAND_MS } = {},
 ) {
   const bis = Date.now() + timeoutMs;
@@ -138,7 +143,7 @@ async function frageZustand(client, name, signal, abstandMs) {
     } catch (fehler) {
       if (versuch >= ABFRAGE_VERSUCHE) {
         throw new FehlerGemini(
-          `Der Verarbeitungszustand des Videos liess sich nicht abfragen: ${kurz(fehler)}`,
+          `Der Verarbeitungszustand des Videos liess sich nicht abfragen: ${kurz(fehler, 300)}`,
           'zustand_unbekannt',
           fehler,
         );
@@ -172,12 +177,11 @@ export async function loescheDatei(name, client) {
  *
  * @returns {Promise<number>} Anzahl geloeschter Dateien.
  */
-export async function loescheAlteKopien({ praefix = 'instagram-', alterMs = 60 * 60 * 1000, client } = {}) {
+export async function loescheAlteKopien({ praefix = INSTAGRAM_PRAEFIX, alterMs = 60 * 60 * 1000, client } = {}) {
   let geloescht = 0;
   try {
     client ??= holeClient();
-    for await (const f of await client.files.list({ config: { pageSize: 100 } })) {
-      if (!f?.displayName?.startsWith(praefix)) continue;
+    for (const f of await dateienMitPraefix(client, [praefix])) {
       const erstellt = Date.parse(f.createTime ?? '');
       if (!Number.isFinite(erstellt) || Date.now() - erstellt < alterMs) continue;
       if (await loescheDatei(f.name, client)) geloescht += 1;
@@ -186,6 +190,64 @@ export async function loescheAlteKopien({ praefix = 'instagram-', alterMs = 60 *
     // Kein Key oder Liste nicht abrufbar: beim naechsten Start erneut.
   }
   return geloescht;
+}
+
+/**
+ * Alle Dateien im Projekt, deren Anzeigename mit einem der Praefixe beginnt.
+ * Dateien anderer Programme im selben Projekt werden nur gezaehlt.
+ *
+ * @returns {Promise<Array<object> & {andere: number}>}
+ */
+export async function dateienMitPraefix(client, praefixe) {
+  const treffer = [];
+  let andere = 0;
+  try {
+    for await (const f of await client.files.list({ config: { pageSize: 100 } })) {
+      if (praefixe.some((p) => f?.displayName?.startsWith(p))) treffer.push(f);
+      else andere += 1;
+    }
+  } catch (fehler) {
+    if (fehler instanceof FehlerGemini) throw fehler;
+    throw new FehlerGemini(
+      `Die Liste der hochgeladenen Dateien liess sich nicht abrufen: ${kurz(fehler, 300)}`,
+      'liste_fehlgeschlagen',
+      fehler,
+    );
+  }
+  return Object.assign(treffer, { andere });
+}
+
+/**
+ * Alle Kopien dieses Servers bei Google, lokale Dateien und Instagram.
+ *
+ * @returns {Promise<{kopien: Array<{name: string, art: 'lokal'|'instagram', groesse: number|null, zustand: string, ablauf: string|null, erstellt: string|null}>, andere: number}>}
+ */
+export async function listeKopien({ client = holeClient() } = {}) {
+  const dateien = await dateienMitPraefix(client, [LOKAL_PRAEFIX, INSTAGRAM_PRAEFIX]);
+  const kopien = dateien
+    .map((f) => ({
+      name: f.name,
+      art: f.displayName.startsWith(LOKAL_PRAEFIX) ? 'lokal' : 'instagram',
+      groesse: f.sizeBytes ? Number(f.sizeBytes) : null,
+      zustand: f.state ?? 'unbekannt',
+      ablauf: f.expirationTime ?? null,
+      erstellt: f.createTime ?? null,
+    }))
+    .sort((a, b) => Date.parse(a.ablauf ?? 0) - Date.parse(b.ablauf ?? 0));
+  return { kopien, andere: dateien.andere };
+}
+
+/**
+ * Loescht alle Kopien dieses Servers bei Google. Dateien anderer Programme im
+ * selben Projekt bleiben unberuehrt.
+ *
+ * @returns {Promise<{geloescht: number, fehlgeschlagen: number}>}
+ */
+export async function loescheAlleKopien({ client = holeClient() } = {}) {
+  const { kopien } = await listeKopien({ client });
+  let geloescht = 0;
+  for (const k of kopien) if (await loescheDatei(k.name, client)) geloescht += 1;
+  return { geloescht, fehlgeschlagen: kopien.length - geloescht };
 }
 
 /** Nur fuer Tests: prueft, ob eine Datei bei Google noch existiert. */
@@ -202,12 +264,3 @@ function abgebrochen() {
   return new FehlerGemini('Der Upload wurde abgebrochen.', 'abgebrochen');
 }
 
-function verarbeitungTimeout() {
-  const wert = Number(process.env.UPLOAD_TIMEOUT_MS?.trim());
-  return Number.isFinite(wert) && wert > 0 ? wert : VERARBEITUNG_TIMEOUT_MS;
-}
-
-function kurz(fehler) {
-  const text = String(fehler?.message ?? fehler ?? 'unbekannter Fehler').replace(/\s+/g, ' ').trim();
-  return text.length > 300 ? `${text.slice(0, 300)}...` : text;
-}

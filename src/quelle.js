@@ -8,17 +8,20 @@
  * es koennte.
  */
 
-import { pruefeYoutubeUrl, FehlerUrl } from './youtube.js';
-import { istLokalerPfad, pruefeLokaleDatei } from './lokal.js';
-
-const YOUTUBE_HOSTS = new Set([
-  'youtube.com', 'www.youtube.com', 'm.youtube.com',
-  'music.youtube.com', 'youtu.be', 'www.youtu.be',
-]);
+import { pruefeYoutubeUrl, YOUTUBE_HOSTS, FehlerUrl } from './youtube.js';
+import { istLokalerPfad, istRelativerPfad, absoluterPfad, pruefeLokaleDatei } from './lokal.js';
+import { bereinigeEingabe } from './hilfen.js';
 
 const INSTAGRAM_HOSTS = new Set([
   'instagram.com', 'www.instagram.com', 'm.instagram.com', 'ddinstagram.com',
+  'instagr.am', 'www.instagr.am',
 ]);
+
+/** Bekannter Host ohne "https://" davor, etwa "youtu.be/ID" oder "instagram.com/reel/ID". */
+function ohneSchema(text) {
+  const host = text.split(/[/?#]/, 1)[0].toLowerCase();
+  return YOUTUBE_HOSTS.has(host) || INSTAGRAM_HOSTS.has(host);
+}
 
 /**
  * Beitragsarten, die ein Video enthalten koennen.
@@ -40,18 +43,20 @@ const INSTAGRAM_SHARE = /^\/share\/(?:(reel|p)\/)?([A-Za-z0-9_-]{1,64})$/;
  * Bestimmt Plattform und normalisierte URL.
  *
  * @param {string} eingabe
- * @returns {{plattform: 'youtube'|'instagram'|'lokal', url: string, id: string, datei?: object}}
+ * @returns {{plattform: 'youtube'|'instagram'|'lokal', url: string, art?: string, zeitInUrl?: string|null, datei?: object}}
  */
 export function erkenneQuelle(eingabe) {
-  if (typeof eingabe !== 'string' || eingabe.trim() === '') {
+  if (typeof eingabe !== 'string' || bereinigeEingabe(eingabe) === '') {
     throw new FehlerUrl('Es wurde keine URL uebergeben.');
   }
-  const roh = eingabe.trim();
+  let roh = bereinigeEingabe(eingabe);
 
   // Vor dem URL-Parser: "C:\..." wuerde dort sonst als Protokoll "c:" gelesen.
   if (istLokalerPfad(roh)) {
     return { plattform: 'lokal', ...pruefeLokaleDatei(roh) };
   }
+  if (ohneSchema(roh)) roh = `https://${roh}`;
+  else if (istRelativerPfad(roh)) absoluterPfad(roh); // wirft mit klarer Meldung
 
   let u;
   try {
@@ -67,7 +72,6 @@ export function erkenneQuelle(eingabe) {
   const host = u.hostname.toLowerCase();
 
   if (YOUTUBE_HOSTS.has(host)) {
-    // Unveraenderter Bestandspfad.
     return { plattform: 'youtube', ...pruefeYoutubeUrl(roh) };
   }
 
@@ -86,8 +90,8 @@ export function erkenneQuelle(eingabe) {
  * Prueft eine Instagram-URL und gibt sie aufgeraeumt zurueck.
  *
  * Query-Parameter fliegen raus: Instagram haengt Tracking-Parameter an, die
- * yt-dlp nicht braucht. Der `share`-Pfad wird durchgereicht, damit yt-dlp die
- * Weiterleitung selbst aufloesen kann.
+ * yt-dlp nicht braucht. Geteilte Links (`art: 'share'`) loest
+ * `loeseInstagramShareAuf` spaeter ueber die Weiterleitung auf.
  */
 export function pruefeInstagramUrl(u, roh) {
   const pfad = u.pathname.replace(/\/+$/, '');
