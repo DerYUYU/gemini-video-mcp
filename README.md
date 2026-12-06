@@ -1,5 +1,7 @@
 # gemini-video-mcp
 
+[![gemini-video-mcp MCP server](https://glama.ai/mcp/servers/DerYUYU/gemini-video-mcp/badges/score.svg)](https://glama.ai/mcp/servers/DerYUYU/gemini-video-mcp)
+
 An MCP server that lets Claude, or any other MCP client, understand public
 YouTube and Instagram videos as well as your own local video files, both what
 is said and what is shown, through the Google Gemini API. It runs over stdio
@@ -83,6 +85,12 @@ never automatic.
 For very short clips static is cheaper and much faster. That is why `auto`
 switches to static for whole Instagram videos and local files up to 60 seconds
 (see [Modes](#modes)).
+
+## Try it on Glama
+
+gemini-video-mcp is listed on [Glama](https://glama.ai/mcp/servers/DerYUYU/gemini-video-mcp). There you can browse its tools, check its quality score and try it online with the [MCP Inspector](https://glama.ai/mcp/inspector) before installing it.
+
+[![gemini-video-mcp MCP server](https://glama.ai/mcp/servers/DerYUYU/gemini-video-mcp/badges/card.svg)](https://glama.ai/mcp/servers/DerYUYU/gemini-video-mcp)
 
 ## Requirements
 
