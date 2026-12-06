@@ -12,6 +12,10 @@ and offers three tools:
 - `video_status` is read-only: status of a local file's copy, a list of all
   copies, and a diagnosis of models, key and yt-dlp.
 
+![Demo: Claude asks gemini-video-mcp about Big Buck Bunny and gets the story and timestamped key moments](docs/demo.gif)
+
+<sub>Real call on the free Gemini API tier (answer shortened; Big Buck Bunny, CC BY 3.0 Blender Foundation). The tool returns text; the frames next to the timestamps were added for illustration and show that the timestamps are right.</sub>
+
 ## Why
 
 Language models cannot watch YouTube videos. The usual workaround is to paste a
